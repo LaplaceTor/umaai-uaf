@@ -1,0 +1,65 @@
+# UAF 剧本仓 CI：四档验收 + deslop-please
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: '**.md'
+  pull_request:
+    branches: [main]
+    paths-ignore: '**.md'
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rustfmt, clippy
+
+      - name: fmt
+        run: |
+          for p in uaf-core uaf-sim uaf-ai uaf-cli uaf-tools uaf-launcher; do
+            cargo fmt -p "$p" -- --check
+          done
+
+      - name: check
+        run: cargo check --workspace --all-targets
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --release
+
+  deslop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: rust-analyzer, rust-src
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install deslop-please
+        run: cargo binstall -y deslop-please
+
+      - name: deslop-please
+        continue-on-error: true
+        run: deslop-please --allow .deslop-please.allow

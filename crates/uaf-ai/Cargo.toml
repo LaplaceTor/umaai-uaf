@@ -1,0 +1,17 @@
+# UAF 在线决策核心（输出信封 / 终局帧 / 运气追踪）
+[package]
+name = "uaf-ai"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+umaai.workspace = true
+umasim.workspace = true
+uaf-core.workspace = true
+anyhow.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+umaai-core.workspace = true

@@ -1,0 +1,30 @@
+# Rust 构建与工具缓存
+/target/
+/.cargo-adv
+
+# 打包与更新临时目录
+/dist/
+/.uaf-update/
+
+# 日志与基准本地临时产物
+/logs/
+/benchmark/_local/**
+*.log
+*.prof
+*.svg
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 蒸馏中间采集样本（体积大，只跟踪最终导出的 data/distilled_apex.toml）
+/data/*.jsonl
+/data/distill_*.jsonl
+
+# 运行期覆盖层（工作目录同名文件，存在才合并；不入库，不影响 data/ 下的默认层）
+/ai_config.toml
+/uaf_config.toml
+
+# 系统文件
+.DS_Store
+Thumbs.db

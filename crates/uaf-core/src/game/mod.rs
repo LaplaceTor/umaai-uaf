@@ -1,0 +1,216 @@
+//! UAF 剧本局面（`UafGame`）、资源快照与装配
+//!
+//! 状态底座复用引擎 `BaseGame`；契约 impl 集中在 [`traits`]，本文件只放 inherent 方法与阶段编排。
+
+pub mod action;
+pub mod distribute;
+pub mod event;
+pub mod restore;
+pub mod stage;
+pub mod state;
+pub mod tournament;
+pub mod train;
+pub mod traits;
+pub mod xiangtan;
+
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
+use anyhow::{Result, ensure};
+use rand::Rng;
+use rand::rngs::StdRng;
+use umaai::Config;
+use umaai_core::rng::StrategyRng;
+use umasim::game::base::{BaseGame, BasePerson, RuleStreams};
+use umasim::game::{Game, InheritInfo, Trainer};
+
+pub use action::{Action, MAX_ACTION_TYPE};
+pub use stage::Stage;
+pub use state::{Color, RyokaKind, RyokaState, UafState, UafView};
+pub use train::TrainingPreview;
+pub use xiangtan::Xiangtan;
+
+use crate::data::UafData;
+
+/// UAF 剧本局面
+#[derive(Debug, Clone, PartialEq)]
+pub struct UafGame {
+    /// 引擎状态底座（经 `Deref` 取用；底座方法名不得与契约方法同名）
+    pub base: BaseGame,
+    /// 人头列表
+    pub persons: Vec<BasePerson>,
+    /// 剧本自持阶段机
+    pub stage: Stage,
+    /// UAF 剧本状态账本（三色/等级/相谈/buff/运动会/凉花）
+    pub uaf: UafState,
+    /// 剧本自持策略流（从规则主种子派生）
+    pub strategy: Option<StrategyRng>,
+    /// 剧本自持资产
+    pub data: Arc<UafData>,
+}
+
+impl Deref for UafGame {
+    type Target = BaseGame;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl DerefMut for UafGame {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.base
+    }
+}
+
+impl UafGame {
+    /// 建一局 UAF（要求宿主已调用 `umaai_core::Data::init`）
+    pub fn newgame(
+        uma_id: u32,
+        deck_ids: &[u32],
+        inherit: InheritInfo,
+        race_grades: &[i32],
+        data: Arc<UafData>,
+    ) -> Result<Self> {
+        let uaf = UafState {
+            is_link_uma: data.is_link_chara(uma_id),
+            ..UafState::default()
+        };
+        let mut game = Self {
+            base: BaseGame::new(
+                uma_id,
+                deck_ids,
+                inherit,
+                data.basic_five_status_limit,
+                race_grades,
+            )?,
+            persons: Vec::new(),
+            stage: Stage::Begin,
+            uaf,
+            strategy: None,
+            data,
+        };
+        game.init_persons()?;
+        Ok(game)
+    }
+
+    /// 追加一个人头
+    pub fn add_person(&mut self, mut person: BasePerson) {
+        person.person_index = self.persons.len() as i32;
+        self.persons.push(person);
+    }
+
+    /// 取剧本资源快照（单一取数口）
+    #[must_use]
+    pub fn view(&self) -> UafView {
+        self.uaf.to_view(self.base.turn)
+    }
+
+    /// 判断动作在当前局面下是否合法
+    #[must_use]
+    pub fn is_action_legal(&self, action: Action) -> bool {
+        match action {
+            Action::Train { train, xiangtan } => {
+                xiangtan.is_legal_for_train(self.uaf.training_color, self.uaf.xiangtan_remain, usize::from(train))
+            }
+            Action::Rest => true,
+            Action::Outgoing => !UafState::is_xiahesu(self.base.turn),
+            Action::Race => self.base.turn > 12 && self.base.turn < 72,
+        }
+    }
+
+    /// 训练结算（委托给 [`train`]）
+    pub(crate) fn do_train(&mut self, train: usize, xiangtan: Xiangtan, rng: &mut impl Rng) -> Result<()> {
+        self.execute_train(train, xiangtan, rng)
+    }
+
+    /// 休息结算（对齐 `Game.cpp:861-879`）
+    pub(crate) fn do_rest(&mut self, rng: &mut impl Rng) -> Result<()> {
+        if UafState::is_xiahesu(self.base.turn) {
+            self.add_vital(40);
+            self.base.uma.add_motivation(1);
+        } else {
+            let r = rng.random_range(0..100);
+            let gain = if r < 25 {
+                70
+            } else if r < 82 {
+                50
+            } else {
+                30
+            };
+            self.add_vital(gain);
+        }
+        self.uaf.last_turn_not_train = true;
+        Ok(())
+    }
+
+    /// 出行结算（凉花已解锁且未满 5 段时优先走凉花出行，否则普通出行）
+    pub(crate) fn do_outgoing(&mut self, rng: &mut impl Rng) -> Result<()> {
+        ensure!(!UafState::is_xiahesu(self.base.turn), "夏合宿期间不能出行");
+        if self.uaf.can_ryoka_outgoing() {
+            self.handle_ryoka_outgoing(rng)?;
+        } else if rng.random_range(0..2) == 0 {
+            self.base.uma.add_motivation(2);
+        } else {
+            self.base.uma.add_motivation(1);
+            self.add_vital(10);
+        }
+        self.uaf.last_turn_not_train = true;
+        Ok(())
+    }
+
+    /// 自选比赛结算（含赛后加成、体力消耗与干劲概率提升）
+    pub(crate) fn do_race(&mut self, rng: &mut impl Rng) -> Result<()> {
+        ensure!(
+            self.base.turn > 12 && self.base.turn < 72,
+            "当前回合 {} 不能自选比赛",
+            self.base.turn
+        );
+        self.run_race_reward(2, 35);
+        self.add_vital(-15);
+        if rng.random_range(0..10) == 0 {
+            self.base.uma.add_motivation(1);
+        }
+        self.base.uma.set_race(self.base.turn);
+        self.uaf.last_turn_not_train = true;
+        Ok(())
+    }
+
+    /// 派生本局面自持的策略流
+    pub(crate) fn reset_strategy_stream(&mut self) {
+        self.strategy = StrategyRng::for_turn(self.base.master(), self.base.turn as u64);
+    }
+
+    /// 单阶段推进
+    pub(crate) fn stage_body<T: Trainer<Self>>(
+        &mut self,
+        trainer: &T,
+        decision: &mut StdRng,
+        streams: &mut RuleStreams,
+        strategy: &mut StrategyRng,
+    ) -> Result<()> {
+        match self.stage {
+            Stage::Begin => {
+                self.distribute_turn(&mut streams.turn_fixed)?;
+            }
+            Stage::Train => {
+                // 生涯 / URA 比赛回合跳过训练决策，由 Stage::End 固定事件结算
+                if !self.base.uma.is_race_turn(self.base.turn) {
+                    let actions = self.list_actions()?;
+                    let selection = trainer.select_action(self, &actions, decision)?;
+                    self.apply_action(&actions[selection], strategy)?;
+                }
+            }
+            Stage::End => {
+                self.check_fixed_events(&mut streams.event)?;
+                self.check_random_events(&mut streams.event);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 从引擎配置与剧本资产装配一局 UAF 局面
+pub fn build_game(cfg: &Config, data: Arc<UafData>) -> Result<UafGame> {
+    UafGame::newgame(cfg.sim.uma, &cfg.sim.cards, cfg.inherit(), cfg.race_grades()?, data)
+}

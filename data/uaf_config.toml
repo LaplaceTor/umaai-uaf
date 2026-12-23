@@ -1,0 +1,20 @@
+# UAF 剧本配置默认层（未知键严格报错；工作目录存在同名文件时按字段覆盖合并）
+
+[trainer]
+sample_order = [0, 1, 2, 3, 4]
+use_distilled = true
+
+[search]
+scheme = "race"
+search_n = 8192
+# 峰值回合合法动作超过该阈值时，先做低预算全量 CRN 粗筛并保送 argmax
+coarse_threshold = 20
+coarse_n = 48
+coarse_keep = 14
+
+[search.apex]
+enabled = true
+# STUB：Phase 4 按 UAF 终局评分分布重新标定
+temperature = 2500.0
+# 未显式指定时按默认参考分推导
+ref_score = 45000.0

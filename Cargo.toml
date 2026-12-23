@@ -1,0 +1,39 @@
+# UAF 剧本仓（uaf / scenarioId 7）workspace 根
+#
+# 独立仓：以 Git Submodule `umaai_next/` 挂载引擎仓并按 path 依赖引用稳定面。
+[workspace]
+resolver = "3"
+members = [
+    "crates/uaf-core",
+    "crates/uaf-sim",
+    "crates/uaf-ai",
+    "crates/uaf-cli",
+    "crates/uaf-tools",
+    "crates/uaf-launcher",
+]
+exclude = ["umaai_next"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+# 引擎稳定面（uaf-core 只依赖前三个；终端样例面另引 umaai-cli；启动器只引 umaai-launcher）
+umaai-core = { path = "umaai_next/crates/umaai-core" }
+umasim = { path = "umaai_next/crates/umasim" }
+umaai = { path = "umaai_next/crates/umaai" }
+umaai-cli = { path = "umaai_next/crates/umaai-cli" }
+umaai-launcher = { path = "umaai_next/crates/umaai-launcher" }
+
+# 本仓内部 crate（按需登记）
+uaf-core = { path = "crates/uaf-core" }
+uaf-sim = { path = "crates/uaf-sim" }
+uaf-ai = { path = "crates/uaf-ai" }
+
+anyhow = "1.0.104"
+rand = { version = "0.9.5", features = ["std_rng"] }
+rayon = "1.10.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "0.9.12"
