@@ -137,8 +137,8 @@ impl Trainer<UafGame> for UafTrainer {
         self.best_action_index(game, actions)
     }
 
-    fn select_choice(&self, _game: &UafGame, _choices: &[Vec<EventChoice>], _rng: &mut StdRng) -> Result<usize> {
-        Ok(0)
+    fn select_choice(&self, game: &UafGame, choices: &[Vec<EventChoice>], _rng: &mut StdRng) -> Result<usize> {
+        Ok(value::select_best_event_choice(game, choices, &self.config))
     }
 }
 

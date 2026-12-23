@@ -11,7 +11,7 @@ mod manual;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use uaf_core::heads::distilled_head::DistilledPolicy;
@@ -64,6 +64,16 @@ fn load_distilled_if_enabled(uaf_cfg: &UafConfig) -> Result<Option<Arc<Distilled
     }
 }
 
+/// 为在线帧派生非零动态搜索种子（混合会话启动熵、帧序号与帧内容 FNV-1a 哈希，避免全回合写死 seed=0）
+fn derive_online_seed(session_salt: u64, frame_seq: u64, frame_contents: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ session_salt ^ frame_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for &b in frame_contents.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
 fn run_online(args: Vec<String>) -> Result<()> {
     let mut root: Option<PathBuf> = None;
     let mut iter = args.into_iter();
@@ -96,8 +106,14 @@ fn run_online(args: Vec<String>) -> Result<()> {
     } else {
         FrameSource::open_replay(&root)?
     };
+    let session_salt = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0x5541_465F_5345_4544, |d| d.as_nanos() as u64);
+    let mut frame_seq: u64 = 0;
     println!("{}", connected_payload(uaf_ai::SCENARIO_KEY));
     while let Some(frame) = source.next_frame(Duration::from_millis(50))? {
+        frame_seq = frame_seq.wrapping_add(1);
+        let decision_seed = derive_online_seed(session_salt, frame_seq, &frame.contents);
         let payload = match frame.kind {
             FrameKind::ThisTurn => match uaf_ai::decide_frame_with_distilled(
                 &frame.contents,
@@ -105,7 +121,7 @@ fn run_online(args: Vec<String>) -> Result<()> {
                 &uaf_cfg,
                 data.clone(),
                 distilled.clone(),
-                0,
+                decision_seed,
             ) {
                 Ok(value) => value,
                 Err(err) => error_payload(uaf_ai::SCENARIO_KEY, &format!("{err:#}")),

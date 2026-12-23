@@ -1,5 +1,6 @@
 //! UAF 局面与动作启发式估值层（手写训练员与 Rollout 策略共用，零堆分配，支持动态权重与技能池凹函数）
 
+use umaai_core::gamedata::EventChoice;
 use umasim::game::{Game, PersonType};
 
 use crate::config::{SkillEvalConfig, UafConfig, ValueWeightsConfig};
@@ -385,6 +386,15 @@ pub fn evaluate_non_train_action_with_config(
                 * weights.vital_cost_scale;
             stat * 5.0 * 1.9 * weights.status_scale + pt * pt_w + mot_value(1) * 0.1 - vital_cost + charge_bonus - 45.0
         }
+        Action::Clinic => {
+            if !game.is_ill() {
+                return f64::NEG_INFINITY;
+            }
+            let remaining = f64::from((77 - turn).clamp(1, 77));
+            // 保健室：+20 体力 + 80% 治愈异常（越早治愈避免后续训练失败/失眠惩罚收益越大）
+            let cure_bonus = 0.80 * (160.0 + remaining * 4.5);
+            vital_gain_value(20) + cure_bonus + charge_bonus
+        }
         Action::Train { .. } => f64::NEG_INFINITY,
     }
 }
@@ -425,4 +435,195 @@ pub fn score_actions_with_config(game: &UafGame, actions: &[Action], config: &Ua
         scores.push(s);
     }
     scores
+}
+
+/// 评估单个事件选项（可能含多概率分支）的期望启发式价值
+#[must_use]
+pub fn evaluate_event_choice_group(game: &UafGame, outcomes: &[EventChoice], config: &UafConfig) -> f64 {
+    if outcomes.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let uma = &game.base.uma;
+    let turn = game.turn();
+    let weights = &config.value;
+    let pt_w = skill_eval::marginal_pt_weight(uma, &config.skill_eval) * weights.pt_scale;
+    let mot_per = if turn < 60 { 85.0 } else { 45.0 };
+    let remaining = f64::from((77 - turn).clamp(1, 77));
+
+    let total_prob: f64 = outcomes.iter().map(|c| f64::from(c.prob.max(0))).sum();
+    let mut expected = 0.0;
+
+    for c in outcomes {
+        let w = if total_prob > 0.0 {
+            f64::from(c.prob.max(0)) / total_prob
+        } else {
+            1.0 / outcomes.len() as f64
+        };
+        let mut score = 0.0;
+
+        // 5 维属性增量
+        for i in 0..5 {
+            let delta = c.value.status_pt[i];
+            if delta != 0 {
+                let cur = uma.five_status[i];
+                let limit = uma.five_status_limit[i];
+                let eff = (cur + delta).clamp(0, limit) - cur;
+                score += f64::from(eff) * marginal_status_weight(turn, cur, limit) * weights.status_scale;
+            }
+        }
+
+        // 技能 PT
+        if c.value.status_pt[5] != 0 {
+            score += f64::from(c.value.status_pt[5]) * pt_w;
+        }
+
+        // 体力变化
+        let dv = c.value.vital;
+        if dv > 0 {
+            let eff = (uma.vital + dv).min(uma.max_vital) - uma.vital;
+            if eff > 0 {
+                score += f64::from(eff)
+                    * marginal_vital_value(turn, uma.vital + eff / 2, uma.max_vital)
+                    * weights.vital_cost_scale;
+            }
+        } else if dv < 0 {
+            let loss = uma.vital - (uma.vital + dv).max(0);
+            if loss > 0 {
+                score -= f64::from(loss)
+                    * marginal_vital_value(turn, (uma.vital - loss / 2).max(0), uma.max_vital)
+                    * weights.vital_cost_scale;
+            }
+        }
+
+        // 干劲变化
+        let dm = c.value.motivation;
+        if dm > 0 {
+            let eff = (uma.motivation + dm).min(5) - uma.motivation;
+            if eff > 0 {
+                score += f64::from(eff) * mot_per;
+            }
+        } else if dm < 0 {
+            let loss = uma.motivation - (uma.motivation + dm).max(1);
+            if loss > 0 {
+                score -= f64::from(loss) * mot_per * 1.15;
+            }
+        }
+
+        // Hint 等级
+        if c.value.hint_level > 0 {
+            score += f64::from(c.value.hint_level) * 35.0 * weights.hint_scale;
+        }
+
+        // 正负状态标记变化
+        if let Some(flags) = &c.add_flags {
+            if flags.qiezhe && !uma.flags.qiezhe {
+                score += 220.0 + remaining * 5.0;
+            }
+            if flags.aijiao && !uma.flags.aijiao {
+                score += f64::from((45 - turn).max(0)) * 8.0;
+            }
+            if flags.good_trainer && !uma.flags.good_trainer {
+                score += 80.0 + remaining * 1.5;
+            }
+            if (flags.bad_trainer && !uma.flags.bad_trainer) || (!flags.ill.is_empty() && uma.flags.ill.is_empty()) {
+                score -= 180.0 + remaining * 3.5;
+            }
+        }
+        if let Some(flags) = &c.remove_flags
+            && ((flags.bad_trainer && uma.flags.bad_trainer) || (!flags.ill.is_empty() && !uma.flags.ill.is_empty()))
+        {
+            score += 180.0 + remaining * 3.5;
+        }
+
+        expected += w * score;
+    }
+    expected
+}
+
+/// 根据期望启发式价值选择最优事件选项索引
+#[must_use]
+pub fn select_best_event_choice(game: &UafGame, choices: &[Vec<EventChoice>], config: &UafConfig) -> usize {
+    if choices.len() <= 1 {
+        return 0;
+    }
+    let mut best_idx = 0;
+    let mut best_score = f64::NEG_INFINITY;
+    for (idx, group) in choices.iter().enumerate() {
+        let s = evaluate_event_choice_group(game, group, config);
+        if s > best_score {
+            best_score = s;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use umaai_core::gamedata::ActionValue;
+
+    use super::*;
+    use crate::game::{Stage, UafState};
+    use crate::{UafData, testing};
+
+    fn make_test_game(turn: i32, vital: i32) -> UafGame {
+        let data = Arc::new(UafData::load(testing::data_dir()).expect("加载 UafData 失败"));
+        let mut game = UafGame {
+            base: Default::default(),
+            persons: vec![],
+            stage: Stage::Train,
+            uaf: UafState::default(),
+            strategy: None,
+            data,
+        };
+        game.base.turn = turn;
+        game.base.uma.vital = vital;
+        game.base.uma.max_vital = 100;
+        game.base.uma.motivation = 3;
+        game.base.uma.five_status = [300; 5];
+        game.base.uma.five_status_limit = game.data.basic_five_status_limit;
+        game
+    }
+
+    #[test]
+    fn select_best_event_choice_prefers_higher_value_option() {
+        let game = make_test_game(20, 60);
+        let low = vec![EventChoice {
+            result: 0,
+            prob: 100,
+            value: ActionValue {
+                status_pt: [5, 0, 0, 0, 0, 0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let high = vec![EventChoice {
+            result: 0,
+            prob: 100,
+            value: ActionValue {
+                status_pt: [20, 10, 0, 0, 0, 40],
+                vital: 20,
+                motivation: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let best = select_best_event_choice(&game, &[low, high], &UafConfig::default());
+        assert_eq!(best, 1);
+    }
+
+    #[test]
+    fn clinic_valuation_active_only_when_ill() {
+        let mut game = make_test_game(20, 70);
+        let cfg = UafConfig::default();
+        assert_eq!(
+            evaluate_non_train_action_with_config(&game, Action::Clinic, &cfg.value, &cfg.skill_eval),
+            f64::NEG_INFINITY
+        );
+        game.base.uma.flags.bad_trainer = true;
+        let score = evaluate_non_train_action_with_config(&game, Action::Clinic, &cfg.value, &cfg.skill_eval);
+        assert!(score > 300.0, "生病时治病估值应显著为正: {score}");
+    }
 }

@@ -322,6 +322,8 @@ impl UafGame {
                 self.add_all_uaf_status(-4);
                 self.base.uma.add_motivation(-3);
                 self.add_vital(10);
+                self.base.uma.flags.bad_trainer = true;
+                self.base.uma.flags.ill.insert(umaai_core::Ill::BAD_TRAINER);
             } else {
                 self.add_uaf_status(train, -5);
                 self.base.uma.add_motivation(-1);

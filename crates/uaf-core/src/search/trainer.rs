@@ -73,7 +73,7 @@ impl Trainer<UafGame> for SearchTrainer {
         Ok(out.best_idx)
     }
 
-    fn select_choice(&self, _game: &UafGame, _choices: &[Vec<EventChoice>], _rng: &mut StdRng) -> Result<usize> {
-        Ok(0)
+    fn select_choice(&self, game: &UafGame, choices: &[Vec<EventChoice>], _rng: &mut StdRng) -> Result<usize> {
+        Ok(crate::value::select_best_event_choice(game, choices, &self.config))
     }
 }
