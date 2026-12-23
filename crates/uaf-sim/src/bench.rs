@@ -94,7 +94,7 @@ pub fn run_one_game<T: Trainer<UafGame>>(
     })
 }
 
-/// 并行运行 `games` 局并汇总统计（`uaf_cfg.search.search_n == 0` 跑启发式，否则跑 `RACE + APEX`）
+/// 并行运行 `games` 局并汇总统计（纯手写 Rollout / 启发式基线）
 pub fn run_batch(
     cfg: &Config,
     data: Arc<UafData>,
@@ -102,15 +102,27 @@ pub fn run_batch(
     games: usize,
     base_seed: u64,
 ) -> Result<(BenchSummary, Vec<GameRunRecord>)> {
+    run_batch_with_distilled(cfg, data, uaf_cfg, None, games, base_seed)
+}
+
+/// 并行运行 `games` 局并汇总统计（可选挂载蒸馏残差头；`search_n == 0` 跑启发式，否则跑 `RACE + APEX`）
+pub fn run_batch_with_distilled(
+    cfg: &Config,
+    data: Arc<UafData>,
+    uaf_cfg: &UafConfig,
+    distilled: Option<Arc<uaf_core::heads::distilled_head::DistilledPolicy>>,
+    games: usize,
+    base_seed: u64,
+) -> Result<(BenchSummary, Vec<GameRunRecord>)> {
     ensure!(games > 0, "局数必须 > 0");
     let records: Result<Vec<GameRunRecord>> = if uaf_cfg.search.search_n == 0 {
-        let trainer = UafTrainer::new(uaf_cfg.clone());
+        let trainer = UafTrainer::with_distilled(uaf_cfg.clone(), distilled);
         (0..games)
             .into_par_iter()
             .map(|i| run_one_game(cfg, data.clone(), &trainer, base_seed.wrapping_add(i as u64)))
             .collect()
     } else {
-        let trainer = SearchTrainer::new(uaf_cfg.clone());
+        let trainer = SearchTrainer::with_distilled(uaf_cfg.clone(), distilled);
         (0..games)
             .into_par_iter()
             .map(|i| run_one_game(cfg, data.clone(), &trainer, base_seed.wrapping_add(i as u64)))

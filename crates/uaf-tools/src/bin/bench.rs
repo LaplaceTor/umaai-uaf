@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+use uaf_core::heads::distilled_head::DistilledPolicy;
 use uaf_core::{UafConfig, UafData};
-use uaf_sim::bench::run_batch;
+use uaf_sim::bench::run_batch_with_distilled;
 use umaai::Config;
 use umaai_core::Data;
 
@@ -16,6 +17,7 @@ fn main() -> Result<()> {
     let mut seed: u64 = 20261223;
     let mut temp: Option<f64> = None;
     let mut ref_score: Option<f64> = None;
+    let mut no_distilled = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -57,6 +59,9 @@ fn main() -> Result<()> {
                         .context("--ref-score 必须为 f64")?,
                 );
             }
+            "--no-distilled" => {
+                no_distilled = true;
+            }
             other => return Err(anyhow!("未知参数: {other}")),
         }
     }
@@ -66,6 +71,9 @@ fn main() -> Result<()> {
     let data = Arc::new(UafData::load(DATA_ROOT)?);
     let mut uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".")?;
     uaf_cfg.search.search_n = search_n;
+    if no_distilled {
+        uaf_cfg.trainer.use_distilled = false;
+    }
     if let Some(t) = temp {
         uaf_cfg.search.apex.temperature = t;
     }
@@ -73,7 +81,14 @@ fn main() -> Result<()> {
         uaf_cfg.search.apex.ref_score = r;
     }
 
-    let (summary, _) = run_batch(&cfg, data, &uaf_cfg, games, seed)?;
+    let distilled = if uaf_cfg.trainer.use_distilled {
+        DistilledPolicy::load_optional(DATA_ROOT)?
+    } else {
+        None
+    };
+    eprintln!("[bench] distilled_active={}", distilled.is_some());
+
+    let (summary, _) = run_batch_with_distilled(&cfg, data, &uaf_cfg, distilled, games, seed)?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }

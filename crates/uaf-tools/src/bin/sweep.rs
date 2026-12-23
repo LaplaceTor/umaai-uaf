@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+use uaf_core::heads::distilled_head::DistilledPolicy;
 use uaf_core::{UafConfig, UafData};
-use uaf_sim::bench::run_batch;
+use uaf_sim::bench::run_batch_with_distilled;
 use umaai::Config;
 use umaai_core::Data;
 
@@ -14,6 +15,7 @@ fn main() -> Result<()> {
     let mut games: usize = 32;
     let mut search_n: usize = 128;
     let mut seed: u64 = 20261223;
+    let mut no_distilled = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -39,6 +41,9 @@ fn main() -> Result<()> {
                     .parse()
                     .context("--seed 必须为 u64")?;
             }
+            "--no-distilled" => {
+                no_distilled = true;
+            }
             other => return Err(anyhow!("未知参数: {other}")),
         }
     }
@@ -46,7 +51,15 @@ fn main() -> Result<()> {
     Data::init(DATA_ROOT)?;
     let cfg = Config::load_with_overlay_file(DATA_ROOT, ".")?;
     let data = Arc::new(UafData::load(DATA_ROOT)?);
-    let base_uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".")?;
+    let mut base_uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".")?;
+    if no_distilled {
+        base_uaf_cfg.trainer.use_distilled = false;
+    }
+    let distilled = if base_uaf_cfg.trainer.use_distilled {
+        DistilledPolicy::load_optional(DATA_ROOT)?
+    } else {
+        None
+    };
 
     // 扫描 APEX 温度（含关闭 APEX 的纯均值基线）与粗筛保留数
     let temps = [None, Some(1500.0), Some(2500.0), Some(3500.0)];
@@ -67,8 +80,9 @@ fn main() -> Result<()> {
                     uaf_cfg.search.apex.enabled = false;
                 }
             }
-            let (summary, _) = run_batch(&cfg, data.clone(), &uaf_cfg, games, seed)?;
+            let (summary, _) = run_batch_with_distilled(&cfg, data.clone(), &uaf_cfg, distilled.clone(), games, seed)?;
             rows.push(serde_json::json!({
+                "distilled_active": distilled.is_some(),
                 "apex_enabled": uaf_cfg.search.apex.enabled,
                 "temperature": t_opt,
                 "coarse_keep": keep,

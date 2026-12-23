@@ -56,7 +56,7 @@ pub fn luck_snapshot_example(total_turns: i32) -> Result<Value> {
     }))
 }
 
-/// 在线决策入口：一帧 `thisTurn.json` → 局面还原（含 UAF 扩展段）→ `RACE + APEX`（或启发式回退）→ 决策信封
+/// 在线决策入口（纯手写基线；如需加载蒸馏权重请调用 [`decide_frame_with_distilled`]）
 pub fn decide_frame(
     frame_json: &str,
     params: &BaseParams,
@@ -64,12 +64,25 @@ pub fn decide_frame(
     data: Arc<UafData>,
     decision_seed: u64,
 ) -> Result<Value> {
+    decide_frame_with_distilled(frame_json, params, config, data, None, decision_seed)
+}
+
+/// 在线决策入口：一帧 `thisTurn.json` → 局面还原（含 UAF 扩展段）→ `RACE + APEX`（或启发式回退，可选叠加蒸馏残差头）→ 决策信封
+pub fn decide_frame_with_distilled(
+    frame_json: &str,
+    params: &BaseParams,
+    config: &UafConfig,
+    data: Arc<UafData>,
+    distilled: Option<Arc<uaf_core::heads::distilled_head::DistilledPolicy>>,
+    decision_seed: u64,
+) -> Result<Value> {
     let status = parse_base_status(frame_json)?;
     let (game, _notes) = UafGame::from_frame_json(frame_json, &status, params, data)?;
     let view = game.view();
+    let trainer = UafTrainer::with_distilled(config.clone(), distilled);
 
     if config.search.search_n > 0 {
-        let out = uaf_core::search::search_root(&game, config, decision_seed)?;
+        let out = uaf_core::search::search_root_with_trainer(&game, config, &trainer, decision_seed)?;
         let best_score = out.candidate_ce.get(out.best_idx).copied().unwrap_or(0.0);
         let candidate_scores: Vec<Option<f64>> = out
             .candidate_ce
@@ -90,6 +103,7 @@ pub fn decide_frame(
             scenario_extra: json!({
                 "source": "race-apex",
                 "apex_enabled": config.search.apex.enabled,
+                "distilled_active": trainer.has_distilled(),
                 "coarse_filtered": out.coarse_filtered,
                 "coarse_survivors": out.coarse_survivors,
                 "total_rollouts": out.total_rollouts,
@@ -104,7 +118,6 @@ pub fn decide_frame(
     }
 
     let actions = game.list_actions()?;
-    let trainer = UafTrainer::new(config.clone());
     let raw_scores = trainer.score_actions(&game, &actions);
     let mut rng = StdRng::seed_from_u64(decision_seed);
     let action_index = trainer.select_action(&game, &actions, &mut rng)?;
@@ -123,6 +136,7 @@ pub fn decide_frame(
         candidate_n: 0,
         scenario_extra: json!({
             "source": "uaf-heuristic",
+            "distilled_active": trainer.has_distilled(),
             "xiangtan_remain": view.xiangtan_remain,
             "buff_num": view.buff_num,
             "color_level_total": view.color_level_total,
@@ -205,13 +219,18 @@ mod tests {
         let data = Arc::new(UafData::load(uaf_core::testing::data_dir())?);
         let mut uaf_cfg = UafConfig::default();
         uaf_cfg.search.search_n = 0;
-        let value = decide_frame(FRAME, &params, &uaf_cfg, data, 0)?;
+        let value = decide_frame(FRAME, &params, &uaf_cfg, data.clone(), 0)?;
         assert_eq!(value["type"], json!("decision"));
         assert_eq!(value["turn"], json!(32));
         assert!(value["action_index"].as_u64().expect("下标") < uaf_core::game::MAX_ACTION_TYPE as u64);
+        assert_eq!(value["scenario_extra"]["distilled_active"], json!(false));
         assert_eq!(value["scenario_extra"]["xiangtan_remain"], json!(2));
         assert_eq!(value["scenario_extra"]["buff_num"], json!([2, 0, 1]));
         assert_eq!(value["scenario_extra"]["color_level_total"], json!([100, 75, 50]));
+
+        let distilled = Arc::new(uaf_core::heads::distilled_head::DistilledPolicy::zeros());
+        let with_dist = decide_frame_with_distilled(FRAME, &params, &uaf_cfg, data, Some(distilled), 0)?;
+        assert_eq!(with_dist["scenario_extra"]["distilled_active"], json!(true));
         Ok(())
     }
 

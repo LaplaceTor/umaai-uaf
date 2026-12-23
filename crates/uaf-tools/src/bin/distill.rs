@@ -16,7 +16,7 @@ use uaf_core::game::{Action, Color, Stage, TrainingPreview};
 use uaf_core::heads::distilled_head::{
     DISTILLED_CAND_DIM, DISTILLED_STATE_DIM, action_group, extract_cand_features, extract_state_features,
 };
-use uaf_core::search::search_root;
+use uaf_core::search::search_root_with_trainer;
 use uaf_core::{UafConfig, UafData, UafTrainer, build_game, value};
 use umaai::Config;
 use umaai_core::Data;
@@ -47,6 +47,7 @@ fn main() -> Result<()> {
     let mut search_n: usize = 2048;
     let mut seed: u64 = 20261223;
     let mut out_path = PathBuf::from("data/distill_samples.jsonl");
+    let mut no_distilled = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -75,6 +76,9 @@ fn main() -> Result<()> {
             "--out" => {
                 out_path = PathBuf::from(args.next().ok_or_else(|| anyhow!("--out 需要输出路径"))?);
             }
+            "--no-distilled" => {
+                no_distilled = true;
+            }
             other => return Err(anyhow!("未知参数: {other}")),
         }
     }
@@ -84,6 +88,9 @@ fn main() -> Result<()> {
     let data = Arc::new(UafData::load(DATA_ROOT)?);
     let mut uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".")?;
     uaf_cfg.search.search_n = search_n;
+    if no_distilled {
+        uaf_cfg.trainer.use_distilled = false;
+    }
 
     let rollout_trainer = UafTrainer::load_from_data_dir(uaf_cfg.clone(), DATA_ROOT)?;
     if let Some(parent) = out_path.parent()
@@ -108,7 +115,7 @@ fn main() -> Result<()> {
                     let turn_seed = game_seed
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                         .wrapping_add(game.turn() as u64);
-                    let out = search_root(&game, &uaf_cfg, turn_seed)?;
+                    let out = search_root_with_trainer(&game, &uaf_cfg, &rollout_trainer, turn_seed)?;
                     let base_scores = value::score_actions(&game, &actions);
                     let best_base = base_scores
                         .iter()

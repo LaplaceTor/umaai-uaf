@@ -92,14 +92,24 @@ pub fn rollout_once(
     Ok(f64::from(branch.uma().calc_score()?))
 }
 
-/// 在给定局面上运行 `RACE + APEX`（含峰值回合两阶段 CRN 粗筛与策略 argmax 强制保送）
+/// 在给定局面上运行 `RACE + APEX`（使用默认纯手写启发式作 Rollout 策略）
 pub fn search_root(game: &UafGame, config: &UafConfig, seed: u64) -> Result<SearchOutput> {
+    let trainer = UafTrainer::new(config.clone());
+    search_root_with_trainer(game, config, &trainer, seed)
+}
+
+/// 在给定局面上运行 `RACE + APEX`（使用调用方提供的 `trainer` 执行策略保送与全部 Rollout）
+pub fn search_root_with_trainer(
+    game: &UafGame,
+    config: &UafConfig,
+    trainer: &UafTrainer,
+    seed: u64,
+) -> Result<SearchOutput> {
     let mut root = game.clone();
     root.set_rule_master(seed);
     let actions = root.list_actions()?;
     ensure!(!actions.is_empty(), "当前局面没有合法动作可供搜索");
 
-    let trainer = UafTrainer::new(config.clone());
     let policy_argmax = trainer.best_action_index(&root, &actions)?;
 
     if actions.len() == 1 || config.search.search_n == 0 {
@@ -139,7 +149,7 @@ pub fn search_root(game: &UafGame, config: &UafConfig, seed: u64) -> Result<Sear
         let results: Result<Vec<(usize, f64)>> = jobs
             .into_par_iter()
             .map(|(idx, rseed)| {
-                let s = rollout_once(&root, actions[idx], rseed, &trainer)?;
+                let s = rollout_once(&root, actions[idx], rseed, trainer)?;
                 Ok((idx, s))
             })
             .collect();
@@ -182,7 +192,7 @@ pub fn search_root(game: &UafGame, config: &UafConfig, seed: u64) -> Result<Sear
         let results: Result<Vec<(usize, f64)>> = jobs
             .into_par_iter()
             .map(|(idx, rseed)| {
-                let s = rollout_once(&root, actions[idx], rseed, &trainer)?;
+                let s = rollout_once(&root, actions[idx], rseed, trainer)?;
                 Ok((idx, s))
             })
             .collect();
@@ -249,11 +259,24 @@ pub fn search_root(game: &UafGame, config: &UafConfig, seed: u64) -> Result<Sear
     })
 }
 
-/// 兼容接口：以引擎 `SearchConfig` 预算调用 `search_root`
+/// 兼容接口：以引擎 `SearchConfig` 预算调用 `search_root`（纯手写 Rollout）
 pub fn search_example(game: &UafGame, config: SearchConfig, seed: u64) -> Result<SearchExample> {
     let mut uaf_cfg = UafConfig::default();
     uaf_cfg.search.search_n = config.search_n;
-    let out = search_root(game, &uaf_cfg, seed)?;
+    let trainer = UafTrainer::new(uaf_cfg.clone());
+    search_example_with_trainer(game, config, &trainer, seed)
+}
+
+/// 兼容接口：以引擎 `SearchConfig` 预算与指定训练员调用 `search_root_with_trainer`
+pub fn search_example_with_trainer(
+    game: &UafGame,
+    config: SearchConfig,
+    trainer: &UafTrainer,
+    seed: u64,
+) -> Result<SearchExample> {
+    let mut uaf_cfg = trainer.config().clone();
+    uaf_cfg.search.search_n = config.search_n;
+    let out = search_root_with_trainer(game, &uaf_cfg, trainer, seed)?;
     Ok(SearchExample {
         best_action: out.best_action,
         best_idx: out.best_idx,
@@ -269,8 +292,37 @@ mod tests {
     use umaai::Config;
 
     use super::*;
+    use crate::heads::distilled_head::{
+        DISTILLED_CAND_DIM, DISTILLED_GROUPS, DISTILLED_HIDDEN_DIM, DISTILLED_STATE_DIM, DISTILLED_VERSION,
+        DistilledPolicy,
+    };
     use crate::testing;
     use crate::{UafData, build_game};
+
+    fn dummy_nonzero_distilled() -> Arc<DistilledPolicy> {
+        let zeros_state = format!("[{}]", ["0.0"; DISTILLED_STATE_DIM].join(", "));
+        let zeros_cand = format!("[{}]", ["0.0"; DISTILLED_CAND_DIM].join(", "));
+        let w_state = vec![zeros_state; DISTILLED_HIDDEN_DIM].join(",\n");
+        let w_cand = vec![zeros_cand; DISTILLED_HIDDEN_DIM].join(",\n");
+        let mut group_rows = Vec::with_capacity(DISTILLED_GROUPS);
+        for g in 0..DISTILLED_GROUPS {
+            let mut row = [0.0_f32; DISTILLED_HIDDEN_DIM];
+            row[0] = (g as f32 + 1.0) * 10.0;
+            group_rows.push(format!(
+                "[{}]",
+                row.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let group_bias = group_rows.join(",\n");
+        let b1 = ["0.0"; DISTILLED_HIDDEN_DIM].join(", ");
+        let mut w2 = ["0.0"; DISTILLED_HIDDEN_DIM];
+        w2[0] = "5.0";
+        let toml = format!(
+            "version = {DISTILLED_VERSION}\nhidden = {DISTILLED_HIDDEN_DIM}\nw_state = [{w_state}]\nw_cand = [{w_cand}]\ngroup_bias = [{group_bias}]\nb1 = [{b1}]\nw2 = [{}]\nb2 = 12.5\n",
+            w2.join(", ")
+        );
+        Arc::new(DistilledPolicy::parse_toml(&toml).expect("合成测试蒸馏权重应合法"))
+    }
 
     #[test]
     fn race_apex_search_returns_aligned_stats_and_triggers_coarse_filter() -> Result<()> {
@@ -300,6 +352,31 @@ mod tests {
             assert!(out.coarse_filtered);
             assert!(out.coarse_survivors <= 4);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn search_root_with_trainer_applies_distilled_policy() -> Result<()> {
+        let Some(dir) = testing::static_data_dir() else {
+            return Ok(());
+        };
+        umaai_core::Data::init(&dir)?;
+        let cfg = Config::load_from_data_root(&dir, None)?;
+        let data = Arc::new(UafData::load(testing::data_dir())?);
+        let mut game = build_game(&cfg, data)?;
+        game.set_rule_master(7);
+        game.run_stage(&UafTrainer::default(), &mut StdRng::seed_from_u64(7))?;
+        game.next();
+
+        let mut uaf_cfg = UafConfig::default();
+        uaf_cfg.search.search_n = 0;
+        let base_trainer = UafTrainer::new(uaf_cfg.clone());
+        let dist_trainer = UafTrainer::with_distilled(uaf_cfg.clone(), Some(dummy_nonzero_distilled()));
+        assert!(dist_trainer.has_distilled());
+
+        let base_out = search_root_with_trainer(&game, &uaf_cfg, &base_trainer, 7)?;
+        let dist_out = search_root_with_trainer(&game, &uaf_cfg, &dist_trainer, 7)?;
+        assert_ne!(base_out.candidate_ce, dist_out.candidate_ce, "蒸馏残差头应对搜索输出生效");
         Ok(())
     }
 }

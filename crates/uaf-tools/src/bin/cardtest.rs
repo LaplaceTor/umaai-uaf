@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use uaf_core::heads::distilled_head::DistilledPolicy;
 use uaf_core::{UafConfig, UafData};
-use uaf_sim::bench::{compare_paired, run_batch};
+use uaf_sim::bench::{compare_paired, run_batch_with_distilled};
 use umaai::Config;
 use umaai_core::Data;
 
@@ -17,6 +18,7 @@ fn main() -> Result<()> {
     let mut games: usize = 100;
     let mut search_n: usize = 0;
     let mut seed: u64 = 20261223;
+    let mut no_distilled = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -65,6 +67,9 @@ fn main() -> Result<()> {
                     .parse()
                     .context("--seed 必须为 u64")?;
             }
+            "--no-distilled" => {
+                no_distilled = true;
+            }
             other => return Err(anyhow!("未知参数: {other}")),
         }
     }
@@ -83,14 +88,23 @@ fn main() -> Result<()> {
     let data = Arc::new(UafData::load(DATA_ROOT)?);
     let mut uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".")?;
     uaf_cfg.search.search_n = search_n;
+    if no_distilled {
+        uaf_cfg.trainer.use_distilled = false;
+    }
+    let distilled = if uaf_cfg.trainer.use_distilled {
+        DistilledPolicy::load_optional(DATA_ROOT)?
+    } else {
+        None
+    };
 
-    let (sum_a, rec_a) = run_batch(&cfg_a, data.clone(), &uaf_cfg, games, seed)?;
-    let (sum_b, rec_b) = run_batch(&cfg_b, data, &uaf_cfg, games, seed)?;
+    let (sum_a, rec_a) = run_batch_with_distilled(&cfg_a, data.clone(), &uaf_cfg, distilled.clone(), games, seed)?;
+    let (sum_b, rec_b) = run_batch_with_distilled(&cfg_b, data, &uaf_cfg, distilled.clone(), games, seed)?;
     let diff = compare_paired(&rec_a, &rec_b, &uaf_cfg)?;
 
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
+            "distilled_active": distilled.is_some(),
             "slot": slot,
             "card_a": cfg_a.sim.cards[slot],
             "card_b": cfg_b.sim.cards[slot],

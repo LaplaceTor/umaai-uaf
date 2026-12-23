@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use uaf_core::heads::distilled_head::DistilledPolicy;
 use uaf_core::{UafConfig, UafData, UafTrainer, build_game};
 use umaai::Config;
 use umaai::protocol::{
@@ -55,6 +56,14 @@ fn run() -> Result<()> {
     }
 }
 
+fn load_distilled_if_enabled(uaf_cfg: &UafConfig) -> Result<Option<Arc<DistilledPolicy>>> {
+    if uaf_cfg.trainer.use_distilled {
+        DistilledPolicy::load_optional(DATA_ROOT).context("载入蒸馏残差头失败")
+    } else {
+        Ok(None)
+    }
+}
+
 fn run_online(args: Vec<String>) -> Result<()> {
     let mut root: Option<PathBuf> = None;
     let mut iter = args.into_iter();
@@ -74,6 +83,7 @@ fn run_online(args: Vec<String>) -> Result<()> {
     let race_grades = cfg.race_grades()?.to_vec();
     let data = Arc::new(UafData::load(DATA_ROOT).context("载入剧本数据失败")?);
     let uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".").context("载入剧本配置失败")?;
+    let distilled = load_distilled_if_enabled(&uaf_cfg)?;
     let scenario_id = u32::try_from(data.scenario_id).context("剧本 ID 必须非负")?;
     let params = BaseParams {
         extra_count: cfg.inherit().extra_count,
@@ -89,7 +99,14 @@ fn run_online(args: Vec<String>) -> Result<()> {
     println!("{}", connected_payload(uaf_ai::SCENARIO_KEY));
     while let Some(frame) = source.next_frame(Duration::from_millis(50))? {
         let payload = match frame.kind {
-            FrameKind::ThisTurn => match uaf_ai::decide_frame(&frame.contents, &params, &uaf_cfg, data.clone(), 0) {
+            FrameKind::ThisTurn => match uaf_ai::decide_frame_with_distilled(
+                &frame.contents,
+                &params,
+                &uaf_cfg,
+                data.clone(),
+                distilled.clone(),
+                0,
+            ) {
                 Ok(value) => value,
                 Err(err) => error_payload(uaf_ai::SCENARIO_KEY, &format!("{err:#}")),
             },
@@ -122,16 +139,22 @@ fn run_search(args: Vec<String>) -> Result<()> {
     Data::init(DATA_ROOT)?;
     let cfg = Config::load_with_overlay_file(DATA_ROOT, ".").context("载入配置失败")?;
     let data = Arc::new(UafData::load(DATA_ROOT).context("载入剧本数据失败")?);
+    let uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".").context("载入剧本配置失败")?;
+    let trainer = UafTrainer::load_from_data_dir(uaf_cfg, DATA_ROOT).context("载入训练员失败")?;
     let mut game = build_game(&cfg, data)?;
     game.next();
     let search_cfg = SearchConfig {
         search_n: 64,
         ..SearchConfig::default()
     };
-    let example = uaf_core::search::search_example(&game, search_cfg, seed)?;
+    let example = uaf_core::search::search_example_with_trainer(&game, search_cfg, &trainer, seed)?;
     println!(
-        "best={} idx={} n={:?} means={:?}",
-        example.best_action, example.best_idx, example.candidate_n, example.candidate_means
+        "best={} idx={} distilled={} n={:?} means={:?}",
+        example.best_action,
+        example.best_idx,
+        trainer.has_distilled(),
+        example.candidate_n,
+        example.candidate_means
     );
     Ok(())
 }
@@ -154,7 +177,7 @@ fn run_game(trainer_name: &str) -> Result<()> {
     let mut runner = Runner::new(&cfg, &mut fe)?;
     match trainer_name {
         "uaf" => {
-            let trainer = UafTrainer::new(uaf_cfg);
+            let trainer = UafTrainer::load_from_data_dir(uaf_cfg, DATA_ROOT).context("载入训练员失败")?;
             runner.run_game(game, &trainer, None)?;
         }
         "random" => {
