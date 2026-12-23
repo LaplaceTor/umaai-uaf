@@ -89,6 +89,22 @@ fn main() -> Result<()> {
     eprintln!("[bench] distilled_active={}", distilled.is_some());
 
     let (summary, _) = run_batch_with_distilled(&cfg, data, &uaf_cfg, distilled, games, seed)?;
-    println!("{}", serde_json::to_string_pretty(&summary)?);
+    eprintln!(
+        "[bench] games={} mean={:.1} raw_mean={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
+        summary.games,
+        summary.mean,
+        summary.raw_mean,
+        summary.stdev,
+        summary.p50,
+        summary.p90,
+        summary.p95,
+        summary.max,
+        summary.apex_ce,
+        summary.apex_ess,
+        summary.apex_ess_ratio * 100.0,
+        summary.all_win_rate * 100.0,
+        summary.avg_total_level,
+    );
+    println!("{}", serde_json::to_string_pretty(&summary.rounded_for_display())?);
     Ok(())
 }

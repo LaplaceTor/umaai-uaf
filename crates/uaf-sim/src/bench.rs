@@ -59,6 +59,30 @@ pub struct BenchSummary {
     pub avg_total_level: f64,
 }
 
+impl BenchSummary {
+    /// 返回仅用于展示的舍入副本（分数/标准差/ESS/总等级保留 1 位小数，比例保留 4 位小数），不影响内部 `f64` 精度
+    #[must_use]
+    pub fn rounded_for_display(&self) -> Self {
+        let r1 = |v: f64| (v * 10.0).round() / 10.0;
+        let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+        Self {
+            games: self.games,
+            mean: r1(self.mean),
+            raw_mean: r1(self.raw_mean),
+            stdev: r1(self.stdev),
+            p50: r1(self.p50),
+            p90: r1(self.p90),
+            p95: r1(self.p95),
+            max: r1(self.max),
+            apex_ce: r1(self.apex_ce),
+            apex_ess: r1(self.apex_ess),
+            apex_ess_ratio: r4(self.apex_ess_ratio),
+            all_win_rate: r4(self.all_win_rate),
+            avg_total_level: r1(self.avg_total_level),
+        }
+    }
+}
+
 /// 同种子 CRN 配对对比结果（B 相对 A 的提升）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedDiff {

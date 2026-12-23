@@ -102,7 +102,7 @@ fn main() -> Result<()> {
                         "temperature": t_opt,
                         "coarse_keep": keep,
                         "ess_warning": ess_warning,
-                        "summary": summary,
+                        "summary": summary.rounded_for_display(),
                     }));
                 }
             }
@@ -165,7 +165,7 @@ fn main() -> Result<()> {
                     "mode": "weights",
                     "preset": name,
                     "distilled_active": distilled.is_some(),
-                    "summary": summary,
+                    "summary": summary.rounded_for_display(),
                 }));
             }
         }
