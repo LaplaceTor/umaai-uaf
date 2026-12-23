@@ -7,8 +7,9 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use uaf_core::config::SkillEvalConfig;
 use uaf_core::search::{SearchTrainer, apex};
-use uaf_core::{UafConfig, UafData, UafGame, UafTrainer, build_game};
+use uaf_core::{UafConfig, UafData, UafGame, UafTrainer, build_game, skill_eval};
 use umaai::Config;
 use umasim::game::{Game, Trainer};
 
@@ -17,8 +18,10 @@ use umasim::game::{Game, Trainer};
 pub struct GameRunRecord {
     /// 主种子
     pub seed: u64,
-    /// 终局评分
+    /// 终局评分（与搜索目标一致的 `skill_eval::terminal_score` 口径）
     pub score: f64,
+    /// 原始线性 PT 终局评分（`uma.calc_score()`，仅用于对照）
+    pub raw_score: f64,
     /// 15 项竞技总等级
     pub total_level: u16,
     /// 5 届运动会是否全 15 胜
@@ -30,8 +33,10 @@ pub struct GameRunRecord {
 pub struct BenchSummary {
     /// 总局数
     pub games: usize,
-    /// 算术均值
+    /// 终局评估分算术均值（与搜索口径一致）
     pub mean: f64,
+    /// 原始线性 PT 终局分算术均值（仅用于对照）
+    pub raw_mean: f64,
     /// 样本标准差
     pub stdev: f64,
     /// 中位数（P50）
@@ -71,10 +76,11 @@ pub struct PairedDiff {
     pub win_rate: f64,
 }
 
-/// 跑完单局 78 回合 UAF 并返回终局记录
+/// 跑完单局 78 回合 UAF 并返回终局记录（统一使用 `skill_eval::terminal_score` 作为主评估分，同时保留 `raw_score` 对照）
 pub fn run_one_game<T: Trainer<UafGame>>(
     cfg: &Config,
     data: Arc<UafData>,
+    skill_eval_cfg: &SkillEvalConfig,
     trainer: &T,
     seed: u64,
 ) -> Result<GameRunRecord> {
@@ -87,12 +93,14 @@ pub fn run_one_game<T: Trainer<UafGame>>(
             break;
         }
     }
-    let score = f64::from(game.uma().calc_score()?);
+    let raw_score = f64::from(game.uma().calc_score()?);
+    let score = skill_eval::terminal_score(&game, skill_eval_cfg)?;
     let view = game.view();
     let all_win = !view.have_lose && view.color_win_count == [25, 25, 25];
     Ok(GameRunRecord {
         seed,
         score,
+        raw_score,
         total_level: game.uaf.total_level(),
         all_win,
     })
@@ -119,17 +127,18 @@ pub fn run_batch_with_distilled(
     base_seed: u64,
 ) -> Result<(BenchSummary, Vec<GameRunRecord>)> {
     ensure!(games > 0, "局数必须 > 0");
+    let skill_eval_cfg = &uaf_cfg.skill_eval;
     let records: Result<Vec<GameRunRecord>> = if uaf_cfg.search.search_n == 0 {
         let trainer = UafTrainer::with_distilled(uaf_cfg.clone(), distilled);
         (0..games)
             .into_par_iter()
-            .map(|i| run_one_game(cfg, data.clone(), &trainer, base_seed.wrapping_add(i as u64)))
+            .map(|i| run_one_game(cfg, data.clone(), skill_eval_cfg, &trainer, base_seed.wrapping_add(i as u64)))
             .collect()
     } else {
         let trainer = SearchTrainer::with_distilled(uaf_cfg.clone(), distilled);
         (0..games)
             .into_par_iter()
-            .map(|i| run_one_game(cfg, data.clone(), &trainer, base_seed.wrapping_add(i as u64)))
+            .map(|i| run_one_game(cfg, data.clone(), skill_eval_cfg, &trainer, base_seed.wrapping_add(i as u64)))
             .collect()
     };
     let records = records?;
@@ -145,6 +154,7 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
         return BenchSummary {
             games: 0,
             mean: 0.0,
+            raw_mean: 0.0,
             stdev: 0.0,
             p50: 0.0,
             p90: 0.0,
@@ -159,6 +169,7 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
     }
     let scores: Vec<f64> = records.iter().map(|r| r.score).collect();
     let mean = scores.iter().sum::<f64>() / n as f64;
+    let raw_mean = records.iter().map(|r| r.raw_score).sum::<f64>() / n as f64;
     let var = if n > 1 {
         scores.iter().map(|&s| (s - mean) * (s - mean)).sum::<f64>() / (n - 1) as f64
     } else {
@@ -179,6 +190,7 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
     BenchSummary {
         games: n,
         mean,
+        raw_mean,
         stdev: var.sqrt(),
         p50: quantile(0.50),
         p90: quantile(0.90),

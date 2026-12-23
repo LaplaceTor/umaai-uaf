@@ -110,12 +110,13 @@ fn run_online(args: Vec<String>) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_or(0x5541_465F_5345_4544, |d| d.as_nanos() as u64);
     let mut frame_seq: u64 = 0;
+    let mut session = uaf_ai::OnlineSession::new(78)?;
     println!("{}", connected_payload(uaf_ai::SCENARIO_KEY));
     while let Some(frame) = source.next_frame(Duration::from_millis(50))? {
         frame_seq = frame_seq.wrapping_add(1);
         let decision_seed = derive_online_seed(session_salt, frame_seq, &frame.contents);
         let payload = match frame.kind {
-            FrameKind::ThisTurn => match uaf_ai::decide_frame_with_distilled(
+            FrameKind::ThisTurn => match session.decide_frame(
                 &frame.contents,
                 &params,
                 &uaf_cfg,
@@ -126,7 +127,7 @@ fn run_online(args: Vec<String>) -> Result<()> {
                 Ok(value) => value,
                 Err(err) => error_payload(uaf_ai::SCENARIO_KEY, &format!("{err:#}")),
             },
-            FrameKind::FinalScore => match uaf_ai::final_example(&frame.contents, scenario_id) {
+            FrameKind::FinalScore => match session.handle_final_frame(&frame.contents, scenario_id) {
                 Ok(value) => value,
                 Err(err) => error_payload(uaf_ai::SCENARIO_KEY, &format!("{err:#}")),
             },

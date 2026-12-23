@@ -49,6 +49,8 @@ pub struct SearchOutput {
     pub coarse_survivors: usize,
     /// 本次搜索总 rollout 次数
     pub total_rollouts: usize,
+    /// 中选动作的 rollout 终局分样本标准差（供在线 `LuckTracker` 使用）
+    pub best_stdev: f64,
     /// 中选动作的 Kish 有效样本量（ESS）
     pub best_ess: f64,
     /// 中选动作的 Kish 有效样本比例（ESS / N）
@@ -127,6 +129,7 @@ pub fn search_root_with_trainer(
             coarse_filtered: false,
             coarse_survivors: 1,
             total_rollouts: 0,
+            best_stdev: 0.0,
             best_ess: 0.0,
             best_ess_ratio: 1.0,
             ess_warning: false,
@@ -258,9 +261,17 @@ pub fn search_root_with_trainer(
         .max_by(|&&a, &&b| candidate_ce[a].total_cmp(&candidate_ce[b]))
         .ok_or_else(|| anyhow!("搜索结束后无存活候选"))?;
 
-    let best_ess = apex::kish_ess(&raw_scores[best_idx], apex_cfg);
-    let best_ess_ratio = apex::ess_ratio(&raw_scores[best_idx], apex_cfg);
-    let ess_warning = apex_cfg.enabled && !raw_scores[best_idx].is_empty() && best_ess_ratio < apex_cfg.min_ess_ratio;
+    let best_scores = &raw_scores[best_idx];
+    let best_stdev = if best_scores.len() > 1 {
+        let m = candidate_means[best_idx];
+        let var = best_scores.iter().map(|&x| (x - m) * (x - m)).sum::<f64>() / (best_scores.len() - 1) as f64;
+        var.sqrt()
+    } else {
+        0.0
+    };
+    let best_ess = apex::kish_ess(best_scores, apex_cfg);
+    let best_ess_ratio = apex::ess_ratio(best_scores, apex_cfg);
+    let ess_warning = apex_cfg.enabled && !best_scores.is_empty() && best_ess_ratio < apex_cfg.min_ess_ratio;
 
     Ok(SearchOutput {
         best_action: actions[best_idx],
@@ -272,6 +283,7 @@ pub fn search_root_with_trainer(
         coarse_filtered,
         coarse_survivors,
         total_rollouts,
+        best_stdev,
         best_ess,
         best_ess_ratio,
         ess_warning,

@@ -56,6 +56,85 @@ pub fn luck_snapshot_example(total_turns: i32) -> Result<Value> {
     }))
 }
 
+/// 跨回合在线会话态：持久化 `LuckTracker`，在每帧搜索后更新运气 / P90 追踪并在新育成或终局时自动重置
+pub struct OnlineSession {
+    total_turns: i32,
+    luck: LuckTracker,
+    last_turn: Option<i32>,
+}
+
+impl OnlineSession {
+    /// 创建在线会话（UAF 默认 `total_turns = 78`）
+    pub fn new(total_turns: i32) -> Result<Self> {
+        Ok(Self {
+            total_turns,
+            luck: LuckTracker::new(P90Config::default(), total_turns)?,
+            last_turn: None,
+        })
+    }
+
+    /// 重置当前会话的运气追踪状态（新开一局时调用）
+    pub fn reset(&mut self) -> Result<()> {
+        self.luck = LuckTracker::new(P90Config::default(), self.total_turns)?;
+        self.last_turn = None;
+        Ok(())
+    }
+
+    /// 处理一帧 `thisTurn.json`：还原局面 → 执行搜索/启发式决策 → 更新会话 `LuckTracker` → 返回决策信封
+    pub fn decide_frame(
+        &mut self,
+        frame_json: &str,
+        params: &BaseParams,
+        config: &UafConfig,
+        data: Arc<UafData>,
+        distilled: Option<Arc<uaf_core::heads::distilled_head::DistilledPolicy>>,
+        decision_seed: u64,
+    ) -> Result<Value> {
+        decide_frame_inner(
+            frame_json,
+            params,
+            config,
+            data,
+            distilled,
+            decision_seed,
+            Some(self),
+        )
+    }
+
+    /// 处理终局帧 `finalScore.json` 并重置会话态以准备下一局
+    pub fn handle_final_frame(&mut self, frame_json: &str, expected_scenario_id: u32) -> Result<Value> {
+        let out = final_example(frame_json, expected_scenario_id)?;
+        self.reset()?;
+        Ok(out)
+    }
+
+    fn observe_search(&mut self, turn: i32, hand_score: f64, best_score: f64, rollout_stdev: f64) -> Option<Value> {
+        if let Some(prev) = self.last_turn
+            && turn < prev
+            && self.reset().is_err()
+        {
+            return None;
+        }
+        self.last_turn = Some(turn);
+        let input = DecisionInput {
+            turn,
+            surface: DecisionSurface::Train,
+            hand_official_score: hand_score,
+            best_official_score: best_score,
+            rollout_stdev: rollout_stdev.max(1.0),
+            career_failed_rate: 0.0,
+            hard_quit_triggered: false,
+        };
+        self.luck.observe_decision(input).ok().map(|snap| {
+            json!({
+                "p90_prob": snap.p90_prob,
+                "luck_z": snap.luck_z,
+                "quit_status": format!("{:?}", snap.quit_status),
+            })
+        })
+    }
+}
+
 /// 在线决策入口（纯手写基线；如需加载蒸馏权重请调用 [`decide_frame_with_distilled`]）
 pub fn decide_frame(
     frame_json: &str,
@@ -76,6 +155,18 @@ pub fn decide_frame_with_distilled(
     distilled: Option<Arc<uaf_core::heads::distilled_head::DistilledPolicy>>,
     decision_seed: u64,
 ) -> Result<Value> {
+    decide_frame_inner(frame_json, params, config, data, distilled, decision_seed, None)
+}
+
+fn decide_frame_inner(
+    frame_json: &str,
+    params: &BaseParams,
+    config: &UafConfig,
+    data: Arc<UafData>,
+    distilled: Option<Arc<uaf_core::heads::distilled_head::DistilledPolicy>>,
+    decision_seed: u64,
+    session: Option<&mut OnlineSession>,
+) -> Result<Value> {
     let status = parse_base_status(frame_json)?;
     let (game, _notes) = UafGame::from_frame_json(frame_json, &status, params, data)?;
     let view = game.view();
@@ -84,6 +175,7 @@ pub fn decide_frame_with_distilled(
     if config.search.search_n > 0 {
         let out = uaf_core::search::search_root_with_trainer(&game, config, &trainer, decision_seed)?;
         let best_score = out.candidate_ce.get(out.best_idx).copied().unwrap_or(0.0);
+        let best_mean = out.candidate_means.get(out.best_idx).copied().unwrap_or(best_score);
         let candidate_scores: Vec<Option<f64>> = out
             .candidate_ce
             .iter()
@@ -91,6 +183,11 @@ pub fn decide_frame_with_distilled(
             .collect();
         let candidate_descriptions: Vec<String> = out.actions.iter().map(ToString::to_string).collect();
         let best_n = out.candidate_n.get(out.best_idx).copied().unwrap_or(0);
+        let luck = if best_score.is_finite() {
+            session.and_then(|s| s.observe_search(status.turn, best_mean, best_score, out.best_stdev))
+        } else {
+            None
+        };
         return Ok(DecisionEnvelope {
             turn: status.turn,
             scenario: SCENARIO_KEY,
@@ -110,6 +207,7 @@ pub fn decide_frame_with_distilled(
                 "coarse_filtered": out.coarse_filtered,
                 "coarse_survivors": out.coarse_survivors,
                 "total_rollouts": out.total_rollouts,
+                "luck": luck,
                 "xiangtan_remain": view.xiangtan_remain,
                 "buff_num": view.buff_num,
                 "color_level_total": view.color_level_total,
@@ -140,6 +238,7 @@ pub fn decide_frame_with_distilled(
         scenario_extra: json!({
             "source": "uaf-heuristic",
             "distilled_active": trainer.has_distilled(),
+            "luck": Value::Null,
             "xiangtan_remain": view.xiangtan_remain,
             "buff_num": view.buff_num,
             "color_level_total": view.color_level_total,

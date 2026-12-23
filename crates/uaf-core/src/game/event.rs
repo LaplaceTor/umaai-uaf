@@ -395,5 +395,11 @@ impl UafGame {
         if rng.random_bool(0.04) {
             self.base.uma.add_motivation(-1);
         }
+
+        // 异常状态：夜ふかし気味（每回合 25% 概率触发熬夜负面事件：-10 体力、-1 干劲）
+        if self.base.uma.flags.ill.contains(umaai_core::Ill::NIGHT) && rng.random_bool(0.25) {
+            self.add_vital(-10);
+            self.base.uma.add_motivation(-1);
+        }
     }
 }
