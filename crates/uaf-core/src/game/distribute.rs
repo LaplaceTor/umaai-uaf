@@ -11,8 +11,8 @@ use super::{Color, RyokaKind, RyokaState, UafGame};
 pub const RYOKA_SSR_CARD_ID: u32 = 30188;
 /// R 都留岐凉花支援卡 ID（5 位）
 pub const RYOKA_R_CARD_ID: u32 = 10104;
-/// 都留岐凉花角色 ID（非卡人头用）
-pub const RYOKA_CHARA_ID: u32 = 9046;
+/// 都留岐凉花角色 ID（非卡人头用，与 `cardDB.json` / `scenario_uaf.json` 一致）
+pub const RYOKA_CHARA_ID: u32 = 9044;
 
 impl UafGame {
     /// 初始化 UAF 人头列表（6 张支援卡 + 理事长 + 记者 + 可选非卡凉花）
