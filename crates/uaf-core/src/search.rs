@@ -14,21 +14,18 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rayon::prelude::*;
 use umasim::game::Game;
-use umasim::search::{FlatSearchGame, SearchConfig};
+use umasim::search::{FlatSearchGame, SearchConfig, race_z_threshold};
 
 use crate::UafConfig;
 use crate::game::{Action, UafGame};
+use crate::skill_eval;
 use crate::trainer::UafTrainer;
 
 pub use trainer::SearchTrainer;
 
-/// CRN RACE 精筛批量大小
-const RACE_BATCH_SIZE: usize = 16;
-/// 启动显著性淘汰前的最低样本数（APEX 偏态重，64 局后配对检验更稳）
-const RACE_MIN_SAMPLES: usize = 64;
-/// 单侧配对 z 淘汰阈值（降低多候选多重比较下的误杀率）
-const RACE_Z_ELIM: f64 = 2.5;
-/// 峰值回合粗筛的乐观上界系数（`CE + COARSE_UCB_Z * SE`）
+/// 几何倍增 RACE 首个检验里程碑（与引擎 `RACE_INIT_N` 对齐）
+const RACE_INIT_N: usize = 64;
+/// 峰值回合粗筛的 Delta 法乐观上界系数（`CE + COARSE_UCB_Z * SE_delta(CE)`）
 const COARSE_UCB_Z: f64 = 1.0;
 
 /// UAF `RACE + APEX` 根节点搜索输出
@@ -52,6 +49,12 @@ pub struct SearchOutput {
     pub coarse_survivors: usize,
     /// 本次搜索总 rollout 次数
     pub total_rollouts: usize,
+    /// 中选动作的 Kish 有效样本量（ESS）
+    pub best_ess: f64,
+    /// 中选动作的 Kish 有效样本比例（ESS / N）
+    pub best_ess_ratio: f64,
+    /// 是否触发 APEX ESS 退化告警（`best_ess_ratio < min_ess_ratio`）
+    pub ess_warning: bool,
 }
 
 /// 兼容旧接口的最小搜索结果
@@ -89,7 +92,7 @@ pub fn rollout_once(
     while branch.next() {
         branch.run_stage(trainer, &mut decision)?;
     }
-    Ok(f64::from(branch.uma().calc_score()?))
+    skill_eval::terminal_score(&branch, &trainer.config().skill_eval)
 }
 
 /// 在给定局面上运行 `RACE + APEX`（使用默认纯手写启发式作 Rollout 策略）
@@ -124,6 +127,9 @@ pub fn search_root_with_trainer(
             coarse_filtered: false,
             coarse_survivors: 1,
             total_rollouts: 0,
+            best_ess: 0.0,
+            best_ess_ratio: 1.0,
+            ess_warning: false,
         });
     }
 
@@ -182,9 +188,14 @@ pub fn search_root_with_trainer(
 
     let coarse_survivors = active.len();
 
-    // 阶段 2：CRN RACE + APEX 精筛（共享种子批量推进 + 单侧配对 z 淘汰）
+    // 阶段 2：几何倍增 CRN RACE + APEX 精筛（64→128→256→...→max_n，对齐引擎 `race_z_threshold` 避免高频 peeking 膨胀）
     while sample_cursor < max_n && active.len() > 1 {
-        let batch_end = (sample_cursor + RACE_BATCH_SIZE).min(max_n);
+        let next_milestone = if sample_cursor < RACE_INIT_N {
+            RACE_INIT_N
+        } else {
+            sample_cursor.saturating_mul(2)
+        };
+        let batch_end = next_milestone.min(max_n);
         let jobs: Vec<(usize, u64)> = active
             .iter()
             .flat_map(|&idx| (sample_cursor..batch_end).map(move |k| (idx, crn_seed(seed, k))))
@@ -203,7 +214,8 @@ pub fn search_root_with_trainer(
         }
         sample_cursor = batch_end;
 
-        if sample_cursor >= RACE_MIN_SAMPLES && active.len() > 1 {
+        if sample_cursor >= RACE_INIT_N && active.len() > 1 {
+            let z_thresh = race_z_threshold(sample_cursor);
             let leader = *active
                 .iter()
                 .max_by(|&&a, &&b| {
@@ -217,7 +229,7 @@ pub fn search_root_with_trainer(
                     return true;
                 }
                 match apex::paired_z_stat(leader_u, &utilities[idx]) {
-                    Some(z) => z <= RACE_Z_ELIM,
+                    Some(z) => z <= z_thresh,
                     None => true,
                 }
             });
@@ -246,6 +258,10 @@ pub fn search_root_with_trainer(
         .max_by(|&&a, &&b| candidate_ce[a].total_cmp(&candidate_ce[b]))
         .ok_or_else(|| anyhow!("搜索结束后无存活候选"))?;
 
+    let best_ess = apex::kish_ess(&raw_scores[best_idx], apex_cfg);
+    let best_ess_ratio = apex::ess_ratio(&raw_scores[best_idx], apex_cfg);
+    let ess_warning = apex_cfg.enabled && !raw_scores[best_idx].is_empty() && best_ess_ratio < apex_cfg.min_ess_ratio;
+
     Ok(SearchOutput {
         best_action: actions[best_idx],
         best_idx,
@@ -256,6 +272,9 @@ pub fn search_root_with_trainer(
         coarse_filtered,
         coarse_survivors,
         total_rollouts,
+        best_ess,
+        best_ess_ratio,
+        ess_warning,
     })
 }
 

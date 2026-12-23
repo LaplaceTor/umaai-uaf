@@ -32,7 +32,7 @@ HIDDEN = 32
 RESIDUAL_CLAMP = 1500.0
 
 
-def load_samples(paths: list[Path]) -> list[dict[str, Any]]:
+def load_samples(paths: list[Path], min_cand_n: int = 0) -> list[dict[str, Any]]:
     samples: list[dict[str, Any]] = []
     for path in paths:
         if not path.exists():
@@ -44,6 +44,12 @@ def load_samples(paths: list[Path]) -> list[dict[str, Any]]:
                     continue
                 row = json.loads(line)
                 cands = row.get("candidates", [])
+                if min_cand_n > 0:
+                    filtered = [
+                        c for c in cands if c.get("sample_n") is None or int(c["sample_n"]) >= min_cand_n
+                    ]
+                    if len(filtered) >= 2:
+                        cands = filtered
                 if len(cands) < 2:
                     continue
                 target_ce = np.asarray([c["target_ce"] for c in cands], dtype=np.float64)
@@ -443,12 +449,13 @@ def main() -> None:
         default=None,
         help="一个或多个 L2 候选（缺省扫描 [3e-4, 1e-3, 3e-3, 1e-2]）",
     )
+    parser.add_argument("--min-cand-n", type=int, default=0, help="过滤 sample_n 低于该值的低样本候选（0 表示不过滤）")
     parser.add_argument("--seed", type=int, default=20261223)
     parser.add_argument("--force", action="store_true", help="即使未通过 OOF/健康度护栏也强制导出")
     parser.add_argument("--report-json", type=Path, default=None, help="可选：保存 CV 与权重诊断 JSON")
     args = parser.parse_args()
 
-    samples = load_samples(args.input)
+    samples = load_samples(args.input, min_cand_n=args.min_cand_n)
     unique_games = len({int(s["seed"]) for s in samples})
     full_packed = pack_dataset(samples)
     print(

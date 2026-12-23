@@ -103,6 +103,9 @@ pub fn decide_frame_with_distilled(
             scenario_extra: json!({
                 "source": "race-apex",
                 "apex_enabled": config.search.apex.enabled,
+                "apex_ess": out.best_ess,
+                "apex_ess_ratio": out.best_ess_ratio,
+                "apex_ess_warning": out.ess_warning,
                 "distilled_active": trainer.has_distilled(),
                 "coarse_filtered": out.coarse_filtered,
                 "coarse_survivors": out.coarse_survivors,

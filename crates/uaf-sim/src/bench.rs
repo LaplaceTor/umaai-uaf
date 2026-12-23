@@ -44,6 +44,10 @@ pub struct BenchSummary {
     pub max: f64,
     /// APEX 确定性等价分（CE）
     pub apex_ce: f64,
+    /// APEX Kish 有效样本量（ESS）
+    pub apex_ess: f64,
+    /// APEX Kish 有效样本比例（ESS / N）
+    pub apex_ess_ratio: f64,
     /// 5 届全胜率（0.0..=1.0）
     pub all_win_rate: f64,
     /// 平均 15 项总等级
@@ -147,6 +151,8 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
             p95: 0.0,
             max: 0.0,
             apex_ce: 0.0,
+            apex_ess: 0.0,
+            apex_ess_ratio: 0.0,
             all_win_rate: 0.0,
             avg_total_level: 0.0,
         };
@@ -167,6 +173,8 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
     let all_win_rate = records.iter().filter(|r| r.all_win).count() as f64 / n as f64;
     let avg_total_level = records.iter().map(|r| f64::from(r.total_level)).sum::<f64>() / n as f64;
     let apex_ce = apex::certainty_equivalent(&scores, &uaf_cfg.search.apex);
+    let apex_ess = apex::kish_ess(&scores, &uaf_cfg.search.apex);
+    let apex_ess_ratio = apex::ess_ratio(&scores, &uaf_cfg.search.apex);
 
     BenchSummary {
         games: n,
@@ -177,6 +185,8 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
         p95: quantile(0.95),
         max: *sorted.last().unwrap_or(&0.0),
         apex_ce,
+        apex_ess,
+        apex_ess_ratio,
         all_win_rate,
         avg_total_level,
     }
