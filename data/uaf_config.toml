@@ -1,7 +1,6 @@
 # UAF 剧本配置默认层（未知键严格报错；工作目录存在同名文件时按字段覆盖合并）
 
 [trainer]
-sample_order = [0, 1, 2, 3, 4]
 use_distilled = true
 
 [search]
@@ -11,6 +10,8 @@ search_n = 8192
 coarse_threshold = 20
 coarse_n = 48
 coarse_keep = 14
+# 中选动作独立无偏重评样本数（0 = 关闭；>0 时用独立种子对中选动作重跑以消除 selection bias）
+unbiased_eval_n = 0
 
 [search.apex]
 enabled = true
@@ -22,9 +23,14 @@ min_ess_ratio = 0.15
 
 [skill_eval]
 enabled = true
-# UAF 离线技能池先验（6 卡 + 固有 + 剧本固定 + 继承，约 75 技能 / 12,500 基础 PT）
+# 当 data/cardSkillPool.json 缺失时的静态先验回退（6 卡 + 固有 + 剧本固定 + 继承）
 pool_skill_count = 75.0
 pool_base_cost = 12500.0
+# 动态技能池建模参数（配合 cardSkillPool.json 与在线 skillHints）
+inherit_skill_count = 15.0
+post_inherit_fixed_tail = 5.0
+fallback_card_dedup_ratio = 0.72
+fallback_base_cost = 180.0
 knee_ratio = 0.78
 k_hi = 2.15
 k_lo = 1.45

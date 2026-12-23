@@ -12,8 +12,6 @@ use umaai::config::{OverlayConfig, parse_with_overlay};
 /// 剧本配置文件名
 pub const UAF_CONFIG_FILE: &str = "uaf_config.toml";
 
-const TRAIN_INDEX_MAX: usize = 4;
-
 /// 搜索分配方案（UAF 锁定 `race` 为生产默认）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,8 +24,6 @@ pub enum SearchSchemeKind {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrainerConfig {
-    /// S1/S2 占位训练顺序
-    pub sample_order: Vec<usize>,
     /// 是否加载 `data/distilled_apex.toml` 动作残差蒸馏头
     pub use_distilled: bool,
 }
@@ -60,6 +56,8 @@ pub struct SearchScopeConfig {
     pub coarse_n: usize,
     /// 两阶段粗筛保留进入精筛的候选上限
     pub coarse_keep: usize,
+    /// 中选动作独立无偏重评样本数（0 = 关闭）
+    pub unbiased_eval_n: usize,
     /// APEX 效用配置
     pub apex: ApexConfig,
 }
@@ -70,10 +68,18 @@ pub struct SearchScopeConfig {
 pub struct SkillEvalConfig {
     /// 是否启用技能池两段凹函数估值（关闭时回退线性 `uma.calc_score()`）
     pub enabled: bool,
-    /// 技能池总技能数先验
+    /// 缺失 `cardSkillPool.json` 时的技能池总技能数先验回退
     pub pool_skill_count: f64,
-    /// 技能池未打折基础总消耗先验（PT）
+    /// 缺失 `cardSkillPool.json` 时的技能池未打折基础总消耗先验回退（PT）
     pub pool_base_cost: f64,
+    /// 继承新增技能数先验
+    pub inherit_skill_count: f64,
+    /// 第三年继承后固定尾部新增技能数估计
+    pub post_inherit_fixed_tail: f64,
+    /// 缺失卡技能数去重系数
+    pub fallback_card_dedup_ratio: f64,
+    /// 未知技能默认未打折基础消耗（PT）
+    pub fallback_base_cost: f64,
     /// 拐点占有效容量上限的比例 `C_knee / C_max`
     pub knee_ratio: f64,
     /// 低 PT 有效区基础斜率
@@ -131,7 +137,6 @@ pub struct UafConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrainerConfigOverlay {
-    sample_order: Option<Vec<usize>>,
     use_distilled: Option<bool>,
 }
 
@@ -152,6 +157,7 @@ pub struct SearchScopeConfigOverlay {
     coarse_threshold: Option<usize>,
     coarse_n: Option<usize>,
     coarse_keep: Option<usize>,
+    unbiased_eval_n: Option<usize>,
     apex: Option<ApexConfigOverlay>,
 }
 
@@ -161,6 +167,10 @@ pub struct SkillEvalConfigOverlay {
     enabled: Option<bool>,
     pool_skill_count: Option<f64>,
     pool_base_cost: Option<f64>,
+    inherit_skill_count: Option<f64>,
+    post_inherit_fixed_tail: Option<f64>,
+    fallback_card_dedup_ratio: Option<f64>,
+    fallback_base_cost: Option<f64>,
     knee_ratio: Option<f64>,
     k_hi: Option<f64>,
     k_lo: Option<f64>,
@@ -198,13 +208,10 @@ impl OverlayConfig for UafConfig {
     type Overlay = UafConfigOverlay;
 
     fn apply_overlay(&mut self, overlay: Self::Overlay) {
-        if let Some(t) = overlay.trainer {
-            if let Some(order) = t.sample_order {
-                self.trainer.sample_order = order;
-            }
-            if let Some(use_distilled) = t.use_distilled {
-                self.trainer.use_distilled = use_distilled;
-            }
+        if let Some(t) = overlay.trainer
+            && let Some(use_distilled) = t.use_distilled
+        {
+            self.trainer.use_distilled = use_distilled;
         }
         if let Some(s) = overlay.search {
             if let Some(scheme) = s.scheme {
@@ -221,6 +228,9 @@ impl OverlayConfig for UafConfig {
             }
             if let Some(ck) = s.coarse_keep {
                 self.search.coarse_keep = ck;
+            }
+            if let Some(ue) = s.unbiased_eval_n {
+                self.search.unbiased_eval_n = ue;
             }
             if let Some(a) = s.apex {
                 if let Some(enabled) = a.enabled {
@@ -246,6 +256,18 @@ impl OverlayConfig for UafConfig {
             }
             if let Some(v) = se.pool_base_cost {
                 self.skill_eval.pool_base_cost = v;
+            }
+            if let Some(v) = se.inherit_skill_count {
+                self.skill_eval.inherit_skill_count = v;
+            }
+            if let Some(v) = se.post_inherit_fixed_tail {
+                self.skill_eval.post_inherit_fixed_tail = v;
+            }
+            if let Some(v) = se.fallback_card_dedup_ratio {
+                self.skill_eval.fallback_card_dedup_ratio = v;
+            }
+            if let Some(v) = se.fallback_base_cost {
+                self.skill_eval.fallback_base_cost = v;
             }
             if let Some(v) = se.knee_ratio {
                 self.skill_eval.knee_ratio = v;
@@ -335,13 +357,6 @@ impl UafConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(!self.trainer.sample_order.is_empty(), "trainer.sample_order 不能为空");
-        for &index in &self.trainer.sample_order {
-            ensure!(
-                index <= TRAIN_INDEX_MAX,
-                "trainer.sample_order 下标越界: {index}（应为 0-{TRAIN_INDEX_MAX}）"
-            );
-        }
         ensure!(self.search.coarse_n > 0, "search.coarse_n 必须 > 0");
         ensure!(self.search.coarse_keep >= 2, "search.coarse_keep 必须 >= 2");
         ensure!(
@@ -405,6 +420,10 @@ impl Default for SkillEvalConfig {
             enabled: true,
             pool_skill_count: 75.0,
             pool_base_cost: 12500.0,
+            inherit_skill_count: 15.0,
+            post_inherit_fixed_tail: 5.0,
+            fallback_card_dedup_ratio: 0.72,
+            fallback_base_cost: 180.0,
             knee_ratio: 0.78,
             k_hi: 2.15,
             k_lo: 1.45,
@@ -435,16 +454,14 @@ impl Default for ValueWeightsConfig {
 impl Default for UafConfig {
     fn default() -> Self {
         Self {
-            trainer: TrainerConfig {
-                sample_order: vec![0, 1, 2, 3, 4],
-                use_distilled: true,
-            },
+            trainer: TrainerConfig { use_distilled: true },
             search: SearchScopeConfig {
                 scheme: SearchSchemeKind::Race,
                 search_n: 8192,
                 coarse_threshold: 20,
                 coarse_n: 48,
                 coarse_keep: 14,
+                unbiased_eval_n: 0,
                 apex: ApexConfig {
                     enabled: true,
                     temperature: 2500.0,

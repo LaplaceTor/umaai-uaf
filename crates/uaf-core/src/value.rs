@@ -206,7 +206,7 @@ pub fn evaluate_training_action_with_config(
                 * weights.status_scale;
         }
     }
-    let pt_w = skill_eval::marginal_pt_weight(uma, skill_cfg) * weights.pt_scale;
+    let pt_w = skill_eval::marginal_pt_weight_for_game(game, skill_cfg) * weights.pt_scale;
     stat_score += f64::from(val[5]) * pt_w;
 
     // 2. 竞技等级与 Buff 推进
@@ -317,7 +317,7 @@ pub fn evaluate_non_train_action_with_config(
 ) -> f64 {
     let turn = game.turn();
     let uma = game.uma();
-    let pt_w = skill_eval::marginal_pt_weight(uma, skill_cfg) * weights.pt_scale;
+    let pt_w = skill_eval::marginal_pt_weight_for_game(game, skill_cfg) * weights.pt_scale;
     // 非训练动作自带下回合训练等级 +3 的蓄力红利
     let charge_bonus = if turn < 71 { 38.0 * weights.level_scale } else { 0.0 };
     let mot_value = |gain: i32| -> f64 {
@@ -446,7 +446,7 @@ pub fn evaluate_event_choice_group(game: &UafGame, outcomes: &[EventChoice], con
     let uma = &game.base.uma;
     let turn = game.turn();
     let weights = &config.value;
-    let pt_w = skill_eval::marginal_pt_weight(uma, &config.skill_eval) * weights.pt_scale;
+    let pt_w = skill_eval::marginal_pt_weight_for_game(game, &config.skill_eval) * weights.pt_scale;
     let mot_per = if turn < 60 { 85.0 } else { 45.0 };
     let remaining = f64::from((77 - turn).clamp(1, 77));
 
