@@ -168,7 +168,8 @@ fn decide_frame_inner(
     session: Option<&mut OnlineSession>,
 ) -> Result<Value> {
     let status = parse_base_status(frame_json)?;
-    let (game, _notes) = UafGame::from_frame_json(frame_json, &status, params, data)?;
+    let (game, _notes) =
+        UafGame::from_frame_json_with_skill_eval(frame_json, &status, params, data, &config.skill_eval)?;
     let view = game.view();
     let trainer = UafTrainer::with_distilled(config.clone(), distilled);
 

@@ -229,18 +229,22 @@ impl UafGame {
                 * mot_factor
                 * youqing_muls[train];
 
-            // 同色连击附加基础值：副属性 floor((link_lv + 1) / 2)，连击 SP 为 color_num - 1
+            // 同色连击附加基础值：副属性 floor((link_lv + 1) / 2)（夏合宿全设施强制 Lv5 → 3），连击 SP 为 color_num - 1
             let mut link_add = [0i32; 6];
             if color_num >= 2 {
                 for (i, slot) in link_add.iter_mut().enumerate().take(5) {
                     if i != train && colors[i].as_index() == color {
-                        let splevel = self.uaf.training_level[color][i];
-                        *slot = if splevel < 30 {
-                            1
-                        } else if splevel < 50 {
-                            2
-                        } else {
+                        *slot = if is_xiahesu {
                             3
+                        } else {
+                            let splevel = self.uaf.training_level[color][i];
+                            if splevel < 30 {
+                                1
+                            } else if splevel < 50 {
+                                2
+                            } else {
+                                3
+                            }
                         };
                     }
                 }
@@ -515,5 +519,15 @@ mod tests {
         game.uaf.training_level[0][1] = 50;
         let p = game.preview_training_with_colors([Color::Blue; 5]);
         assert_eq!(p.train_value[0][1], 3, "0 起步连击副属性应吃 card_mul 但不吃马娘成长率");
+    }
+
+    #[test]
+    fn xiahesu_forces_lv5_link_substat_add() {
+        let mut game = make_clean_game();
+        game.base.turn = 36; // 经典年夏合宿
+        game.uaf.training_level[0][1] = 10; // 低竞技等级在夏合宿仍按 Lv5 折算 link_add = 3
+        let p = game.preview_training_with_colors([Color::Blue; 5]);
+        // 耐力在蓝速 Lv5 基础值为 0，夏合宿 link_add = 3，乘绝好调 1.2 -> floor(3.6) = 3
+        assert_eq!(p.train_value[0][1], 3, "夏合宿期间连击副属性基础值应按设施 Lv5 取 3");
     }
 }

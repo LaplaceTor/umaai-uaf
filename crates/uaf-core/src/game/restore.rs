@@ -10,6 +10,7 @@ use umaai::{BaseParams, BaseStatus, FrameNote, FrameOutcome};
 use umasim::game::{Game, PersonType};
 
 use super::{Color, Stage, UafGame, UafState};
+use crate::config::SkillEvalConfig;
 use crate::data::UafData;
 
 /// 旧协议 `personDistribution` 中的非卡槽位编码
@@ -56,18 +57,26 @@ struct UafFrameExtra {
 }
 
 impl UafGame {
-    /// 仅从 `BaseStatus` 还原局面（无 UAF 扩展段时使用默认账本）
+    /// 仅从 `BaseStatus` 还原局面（使用默认 `SkillEvalConfig`）
     pub fn from_frame(
         status: &BaseStatus,
         params: &BaseParams,
         data: Arc<UafData>,
     ) -> Result<(Self, Vec<FrameNote>)> {
+        Self::from_frame_with_skill_eval(status, params, data, &SkillEvalConfig::default())
+    }
+
+    /// 仅从 `BaseStatus` 还原局面（透传自定义 `SkillEvalConfig` 构建动态技能池先验）
+    pub fn from_frame_with_skill_eval(
+        status: &BaseStatus,
+        params: &BaseParams,
+        data: Arc<UafData>,
+        skill_eval: &SkillEvalConfig,
+    ) -> Result<(Self, Vec<FrameNote>)> {
         let FrameOutcome { game: base, notes } = status.to_base_game(params)?;
-        let skill_pool_prior = data.skill_pool().build_deck_prior(
-            base.uma.uma_id,
-            &status.card_id,
-            &crate::config::SkillEvalConfig::default(),
-        );
+        let skill_pool_prior = data
+            .skill_pool()
+            .build_deck_prior(base.uma.uma_id, &status.card_id, skill_eval);
         let uaf = UafState {
             is_link_uma: data.is_link_chara(base.uma.uma_id),
             skill_pool_prior,
@@ -85,14 +94,25 @@ impl UafGame {
         Ok((game, notes))
     }
 
-    /// 从完整在线帧 JSON 还原局面（先走 `BaseStatus` 底座，再叠加 UAF 扩展段）
+    /// 从完整在线帧 JSON 还原局面（使用默认 `SkillEvalConfig`）
     pub fn from_frame_json(
         frame_json: &str,
         status: &BaseStatus,
         params: &BaseParams,
         data: Arc<UafData>,
     ) -> Result<(Self, Vec<FrameNote>)> {
-        let (mut game, notes) = Self::from_frame(status, params, data)?;
+        Self::from_frame_json_with_skill_eval(frame_json, status, params, data, &SkillEvalConfig::default())
+    }
+
+    /// 从完整在线帧 JSON 还原局面（透传自定义 `SkillEvalConfig`，用于动态技能池先验与 `skillHints` 快照）
+    pub fn from_frame_json_with_skill_eval(
+        frame_json: &str,
+        status: &BaseStatus,
+        params: &BaseParams,
+        data: Arc<UafData>,
+        skill_eval: &SkillEvalConfig,
+    ) -> Result<(Self, Vec<FrameNote>)> {
+        let (mut game, notes) = Self::from_frame_with_skill_eval(status, params, data, skill_eval)?;
         let root: Value = serde_json::from_str(frame_json).context("解析 UAF 帧 JSON 失败")?;
 
         // 兼容顶层直接放 UAF 字段，或挂在 `uaf` / `baseGame` 下的封包格式
@@ -115,12 +135,11 @@ impl UafGame {
                 .filter_map(|(k, v)| k.parse::<u32>().ok().map(|id| (id, v)))
                 .collect();
             if !parsed.is_empty() {
-                let default_se = crate::config::SkillEvalConfig::default();
                 let snap = game.data.skill_pool().snapshot_from_hints(
                     game.base.turn,
                     &parsed,
                     game.base.uma.total_hints,
-                    default_se.fallback_base_cost,
+                    skill_eval.fallback_base_cost,
                 );
                 game.uaf.online_skill_snapshot = Some(snap);
             }

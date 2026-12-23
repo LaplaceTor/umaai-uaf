@@ -76,15 +76,15 @@ impl UafGame {
                 self.add_jiban(pid, 5);
             }
             2 => {
-                // 第 3 段双选项：上选项「回 50 体力 + 干劲 +1」vs 下选项「+45 基础速度（满破 +54 速）」
+                // 第 3 段双选项均给干劲 +1：上选项「回 50 体力」vs 下选项「+45 基础速度（满破 +54 速）」
                 let vital_headroom = self.base.uma.max_vital - self.base.uma.vital;
                 let spd_headroom = self.base.uma.five_status_limit[0] - self.base.uma.five_status[0];
-                if vital_headroom < 25 && self.base.uma.motivation >= 5 && spd_headroom >= 35 {
+                if vital_headroom < 25 && spd_headroom >= 35 {
                     self.add_status_friend(0, 45);
                 } else {
                     self.add_vital_friend(50);
-                    self.base.uma.add_motivation(1);
                 }
+                self.base.uma.add_motivation(1);
                 self.add_jiban(pid, 7);
             }
             3 => {
@@ -318,13 +318,13 @@ impl UafGame {
                 }
                 if all_win {
                     self.add_all_uaf_status(55);
-                    self.base.uma.skill_pt += 180;
-                    // 终局全胜固定剧本 Hint（爆熱のキラメキ！Lv3）
+                    // 原始 PT 140 + 爆熱のキラメキ！Lv3（避免与旧版 +40 PT 折算重复计价）
+                    self.base.uma.skill_pt += 140;
                     self.base.uma.total_hints += 3;
                 } else if all_totally_win {
                     self.add_all_uaf_status(30);
-                    self.base.uma.skill_pt += 130;
-                    // 终局全综合优胜固定剧本 Hint（爆熱のキラメキ！Lv1）
+                    // 原始 PT 90 + 爆熱のキラメキ！Lv1
+                    self.base.uma.skill_pt += 90;
                     self.base.uma.total_hints += 1;
                 } else {
                     self.add_all_uaf_status(20);
