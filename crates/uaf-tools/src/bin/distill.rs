@@ -130,14 +130,9 @@ fn main() -> Result<()> {
                         .fold(f64::NEG_INFINITY, f64::max);
                     let state = extract_state_features(&game);
 
-                    // 峰值回合触发两阶段粗筛时，过滤仅跑了 coarse_n（低样本高噪）即被淘汰的候选，
-                    // 仅保留进入精筛的高信噪比候选写入蒸馏目标分布（始终保留 out.best_idx）
-                    let filter_coarse = out.coarse_filtered && search_n > uaf_cfg.search.coarse_n;
-                    let min_keep_n = if filter_coarse {
-                        uaf_cfg.search.coarse_n + 1
-                    } else {
-                        0
-                    };
+                    // 峰值回合触发两阶段粗筛时，直接按 SearchOutput.fine_indices 显式保留精筛幸存者
+                    // （不再依赖 candidate_n > coarse_n 反推，避免调大 coarse_n 后误杀精筛早停候选）
+                    let filter_coarse = out.coarse_filtered;
 
                     let mut cached_colors: [Option<[Color; 5]>; 10] = [None; 10];
                     let mut cached_previews: [Option<TrainingPreview>; 10] = Default::default();
@@ -146,7 +141,7 @@ fn main() -> Result<()> {
 
                     for (idx, &action) in actions.iter().enumerate() {
                         let sample_n = out.candidate_n[idx];
-                        if filter_coarse && sample_n < min_keep_n && idx != out.best_idx {
+                        if filter_coarse && !out.fine_indices.contains(&idx) && idx != out.best_idx {
                             continue;
                         }
                         if idx == out.best_idx {

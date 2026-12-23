@@ -61,6 +61,7 @@ pub struct OnlineSession {
     total_turns: i32,
     luck: LuckTracker,
     last_turn: Option<i32>,
+    last_luck_snapshot: Option<Value>,
 }
 
 impl OnlineSession {
@@ -70,6 +71,7 @@ impl OnlineSession {
             total_turns,
             luck: LuckTracker::new(P90Config::default(), total_turns)?,
             last_turn: None,
+            last_luck_snapshot: None,
         })
     }
 
@@ -77,6 +79,7 @@ impl OnlineSession {
     pub fn reset(&mut self) -> Result<()> {
         self.luck = LuckTracker::new(P90Config::default(), self.total_turns)?;
         self.last_turn = None;
+        self.last_luck_snapshot = None;
         Ok(())
     }
 
@@ -109,11 +112,14 @@ impl OnlineSession {
     }
 
     fn observe_search(&mut self, turn: i32, hand_score: f64, best_score: f64, rollout_stdev: f64) -> Option<Value> {
-        if let Some(prev) = self.last_turn
-            && turn < prev
-            && self.reset().is_err()
-        {
-            return None;
+        if let Some(prev) = self.last_turn {
+            // 同回合重复帧去重：直接返回上次快照，避免重复推进 LuckTracker
+            if turn == prev {
+                return self.last_luck_snapshot.clone();
+            }
+            if turn < prev && self.reset().is_err() {
+                return None;
+            }
         }
         self.last_turn = Some(turn);
         let input = DecisionInput {
@@ -125,13 +131,15 @@ impl OnlineSession {
             career_failed_rate: 0.0,
             hard_quit_triggered: false,
         };
-        self.luck.observe_decision(input).ok().map(|snap| {
+        let snapshot = self.luck.observe_decision(input).ok().map(|snap| {
             json!({
                 "p90_prob": snap.p90_prob,
                 "luck_z": snap.luck_z,
                 "quit_status": format!("{:?}", snap.quit_status),
             })
-        })
+        });
+        self.last_luck_snapshot.clone_from(&snapshot);
+        snapshot
     }
 }
 
@@ -176,7 +184,14 @@ fn decide_frame_inner(
     if config.search.search_n > 0 {
         let out = uaf_core::search::search_root_with_trainer(&game, config, &trainer, decision_seed)?;
         let best_score = out.candidate_ce.get(out.best_idx).copied().unwrap_or(0.0);
-        let best_mean = out.candidate_means.get(out.best_idx).copied().unwrap_or(best_score);
+        let best_mean = out.candidate_means.get(out.best_idx).copied().unwrap_or(0.0);
+        // 统一官方分口径（算术均值），手写/策略基策与中选动作同尺度比较，避免混用 mean 与 APEX CE
+        let hand_mean = out
+            .candidate_means
+            .get(out.policy_argmax)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(best_mean);
         let candidate_scores: Vec<Option<f64>> = out
             .candidate_ce
             .iter()
@@ -184,8 +199,8 @@ fn decide_frame_inner(
             .collect();
         let candidate_descriptions: Vec<String> = out.actions.iter().map(ToString::to_string).collect();
         let best_n = out.candidate_n.get(out.best_idx).copied().unwrap_or(0);
-        let luck = if best_score.is_finite() {
-            session.and_then(|s| s.observe_search(status.turn, best_mean, best_score, out.best_stdev))
+        let luck = if best_mean.is_finite() {
+            session.and_then(|s| s.observe_search(status.turn, hand_mean, best_mean, out.best_stdev))
         } else {
             None
         };
@@ -215,6 +230,7 @@ fn decide_frame_inner(
                     "clean": out.health.is_clean(),
                 },
                 "chosen_unbiased_score": out.chosen_unbiased_score,
+                "chosen_unbiased_mean": out.chosen_unbiased_mean,
                 "candidate_paired_se": out.paired_se,
                 "luck": luck,
                 "xiangtan_remain": view.xiangtan_remain,

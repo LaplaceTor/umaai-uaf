@@ -72,6 +72,8 @@ pub struct SearchOutput {
     pub best_action: Action,
     /// 中选动作在 `list_actions` 中的下标
     pub best_idx: usize,
+    /// 策略先验（手写 + 蒸馏）打分最高的动作下标
+    pub policy_argmax: usize,
     /// 全部合法动作列表
     pub actions: Vec<Action>,
     /// 各候选最终 rollout 样本数
@@ -86,6 +88,8 @@ pub struct SearchOutput {
     pub coarse_filtered: bool,
     /// 粗筛后进入精筛的候选数量
     pub coarse_survivors: usize,
+    /// 进入精筛阶段的候选动作下标列表（未粗筛时为全候选 `0..actions.len()`）
+    pub fine_indices: Vec<usize>,
     /// 本次搜索总 rollout 次数（粗筛 + 精筛）
     pub total_rollouts: usize,
     /// 中选动作的 rollout 终局分样本标准差（供在线 `LuckTracker` 使用）
@@ -100,8 +104,10 @@ pub struct SearchOutput {
     pub health: RolloutHealth,
     /// 按 CRN 序号对齐的精筛阶段原始分（全候选空间下标对齐）
     pub ordered_rollouts: Option<OrderedRollouts>,
-    /// 对中选动作做独立无偏重评后的终局均分（`unbiased_eval_n == 0` 时为 `None`）
+    /// 对中选动作做独立无偏重评后的目标分（APEX 开启时为 CE，关闭时为算术均值；`unbiased_eval_n == 0` 时为 `None`）
     pub chosen_unbiased_score: Option<f64>,
+    /// 对中选动作做独立无偏重评后的算术均值（`unbiased_eval_n == 0` 时为 `None`）
+    pub chosen_unbiased_mean: Option<f64>,
 }
 
 /// 兼容旧接口的最小搜索结果
@@ -184,13 +190,15 @@ pub fn search_root_with_trainer(
         return Ok(SearchOutput {
             best_action: actions[policy_argmax],
             best_idx: policy_argmax,
+            policy_argmax,
             actions,
             candidate_n: vec![0; n_act],
             candidate_means: scores.clone(),
             candidate_ce: scores,
             paired_se: vec![None; n_act],
             coarse_filtered: false,
-            coarse_survivors: 1,
+            coarse_survivors: n_act,
+            fine_indices: (0..n_act).collect(),
             total_rollouts: 0,
             best_stdev: 0.0,
             best_ess: 0.0,
@@ -199,6 +207,7 @@ pub fn search_root_with_trainer(
             health: RolloutHealth::default(),
             ordered_rollouts: None,
             chosen_unbiased_score: None,
+            chosen_unbiased_mean: None,
         });
     }
 
@@ -361,9 +370,9 @@ pub fn search_root_with_trainer(
     );
     let total_rollouts = health.succeeded;
 
-    // 可选：独立单动作无偏重评（消除多候选 winner's curse / selection bias）
-    let chosen_unbiased_score = if config.search.unbiased_eval_n > 0 {
-        let eval_cfg = make_engine_search_config(SearchScheme::Ucb, config.search.unbiased_eval_n, false);
+    // 可选：独立单动作无偏重评（消除多候选 winner's curse / selection bias，口径与 candidate_ce 对齐）
+    let (chosen_unbiased_score, chosen_unbiased_mean) = if config.search.unbiased_eval_n > 0 {
+        let eval_cfg = make_engine_search_config(SearchScheme::Ucb, config.search.unbiased_eval_n, true);
         let eval_searcher = FlatSearch::<UafGame>::new(eval_cfg)
             .with_rollout_trainer(trainer.clone())
             .with_parallel(true);
@@ -371,18 +380,27 @@ pub fn search_root_with_trainer(
         let eval_out = eval_searcher.search_with(&root, &[actions[best_idx]], &mut eval_rng, |g, a, rseed| {
             rollout_once(g, *a, rseed, trainer)
         })?;
-        eval_out
-            .action_results
-            .first()
-            .filter(|r| r.count() > 0)
-            .map(umasim::search::ActionResult::mean)
+        let eval_raw: Vec<f64> = eval_out
+            .ordered_rollouts
+            .as_ref()
+            .and_then(|o| o.per_candidate.first())
+            .map(|slots| slots.iter().copied().flatten().filter(|s| s.is_finite()).collect())
+            .unwrap_or_default();
+        if eval_raw.is_empty() {
+            (None, None)
+        } else {
+            let mean = eval_raw.iter().sum::<f64>() / eval_raw.len() as f64;
+            let ce = apex::certainty_equivalent(&eval_raw, apex_cfg);
+            (Some(ce), Some(mean))
+        }
     } else {
-        None
+        (None, None)
     };
 
     Ok(SearchOutput {
         best_action: actions[best_idx],
         best_idx,
+        policy_argmax,
         actions,
         candidate_n,
         candidate_means,
@@ -390,6 +408,7 @@ pub fn search_root_with_trainer(
         paired_se,
         coarse_filtered,
         coarse_survivors,
+        fine_indices,
         total_rollouts,
         best_stdev,
         best_ess,
@@ -401,6 +420,7 @@ pub fn search_root_with_trainer(
             per_candidate: full_ordered_raw,
         }),
         chosen_unbiased_score,
+        chosen_unbiased_mean,
     })
 }
 
@@ -494,10 +514,14 @@ mod tests {
         assert_eq!(out.candidate_ce.len(), out.actions.len());
         assert_eq!(out.paired_se.len(), out.actions.len());
         assert!(out.best_idx < out.actions.len());
+        assert!(out.policy_argmax < out.actions.len());
+        assert_eq!(out.fine_indices.len(), out.coarse_survivors);
+        assert!(out.fine_indices.contains(&out.best_idx));
         assert!(out.total_rollouts > 0);
         assert!(out.health.is_clean());
         assert!(out.ordered_rollouts.is_some());
         assert!(out.chosen_unbiased_score.is_some());
+        assert!(out.chosen_unbiased_mean.is_some());
         if out.actions.len() > 4 {
             assert!(out.coarse_filtered);
             assert!(out.coarse_survivors <= 4);
