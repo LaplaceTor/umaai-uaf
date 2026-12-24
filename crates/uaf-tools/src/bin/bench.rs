@@ -18,6 +18,7 @@ fn main() -> Result<()> {
     let mut temp: Option<f64> = None;
     let mut ref_score: Option<f64> = None;
     let mut no_distilled = false;
+    let mut decks_spec: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -62,6 +63,9 @@ fn main() -> Result<()> {
             "--no-distilled" => {
                 no_distilled = true;
             }
+            "--decks" => {
+                decks_spec = Some(args.next().ok_or_else(|| anyhow!("--decks 需要预设列表或 all"))?);
+            }
             other => return Err(anyhow!("未知参数: {other}")),
         }
     }
@@ -88,23 +92,57 @@ fn main() -> Result<()> {
     };
     eprintln!("[bench] distilled_active={}", distilled.is_some());
 
-    let (summary, _) = run_batch_with_distilled(&cfg, data, &uaf_cfg, distilled, games, seed)?;
-    eprintln!(
-        "[bench] games={} mean={:.1} raw_mean={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
-        summary.games,
-        summary.mean,
-        summary.raw_mean,
-        summary.stdev,
-        summary.p50,
-        summary.p90,
-        summary.p95,
-        summary.max,
-        summary.apex_ce,
-        summary.apex_ess,
-        summary.apex_ess_ratio * 100.0,
-        summary.all_win_rate * 100.0,
-        summary.avg_total_level,
-    );
-    println!("{}", serde_json::to_string_pretty(&summary.rounded_for_display())?);
+    if let Some(spec) = decks_spec {
+        let presets = uaf_tools::parse_deck_presets(&spec)?;
+        let mut rows = Vec::with_capacity(presets.len());
+        for preset in presets {
+            let mut deck_cfg = cfg.clone();
+            deck_cfg.sim.cards = preset.cards.to_vec();
+            let (summary, _) =
+                run_batch_with_distilled(&deck_cfg, data.clone(), &uaf_cfg, distilled.clone(), games, seed)?;
+            eprintln!(
+                "[bench:{}] games={} mean={:.1} raw_mean={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
+                preset.name,
+                summary.games,
+                summary.mean,
+                summary.raw_mean,
+                summary.stdev,
+                summary.p50,
+                summary.p90,
+                summary.p95,
+                summary.max,
+                summary.apex_ce,
+                summary.apex_ess,
+                summary.apex_ess_ratio * 100.0,
+                summary.all_win_rate * 100.0,
+                summary.avg_total_level,
+            );
+            rows.push(serde_json::json!({
+                "deck": preset.name,
+                "cards": preset.cards,
+                "summary": summary.rounded_for_display(),
+            }));
+        }
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        let (summary, _) = run_batch_with_distilled(&cfg, data, &uaf_cfg, distilled, games, seed)?;
+        eprintln!(
+            "[bench] games={} mean={:.1} raw_mean={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
+            summary.games,
+            summary.mean,
+            summary.raw_mean,
+            summary.stdev,
+            summary.p50,
+            summary.p90,
+            summary.p95,
+            summary.max,
+            summary.apex_ce,
+            summary.apex_ess,
+            summary.apex_ess_ratio * 100.0,
+            summary.all_win_rate * 100.0,
+            summary.avg_total_level,
+        );
+        println!("{}", serde_json::to_string_pretty(&summary.rounded_for_display())?);
+    }
     Ok(())
 }

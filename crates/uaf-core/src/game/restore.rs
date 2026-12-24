@@ -111,14 +111,20 @@ impl UafGame {
             .iter_mut()
             .find(|p| p.person_type == PersonType::Yayoi)
         {
-            yayoi.friendship = status.friendship_noncard_yayoi.clamp(0, 100);
+            let fb = status.friendship_noncard_yayoi.clamp(0, 100);
+            if fb > 0 || yayoi.friendship == 0 {
+                yayoi.friendship = fb;
+            }
         }
         if let Some(reporter) = self
             .persons
             .iter_mut()
             .find(|p| p.person_type == PersonType::Reporter)
         {
-            reporter.friendship = status.friendship_noncard_reporter.clamp(0, 100);
+            let fb = status.friendship_noncard_reporter.clamp(0, 100);
+            if fb > 0 || reporter.friendship == 0 {
+                reporter.friendship = fb;
+            }
         }
         if self.uaf.ryoka.kind != RyokaKind::None {
             let from_friend = match self.base.friend.out_state {
@@ -241,12 +247,17 @@ impl UafGame {
                 "uaf_trainingColor 长度应为 5，实际 {}",
                 colors.len()
             );
-            for (slot, &raw) in self.uaf.training_color.iter_mut().zip(colors) {
-                let idx = match raw {
-                    1..=3 => (raw - 1) as usize,
-                    other => bail!("uaf_trainingColor 编码非法: {other}（应为 1..=3）"),
-                };
-                *slot = Color::from_index(idx)?;
+            // 比赛回合真机可能上报全 0 占位颜色槽，允许跳过而不报错
+            let race_zero_placeholder =
+                self.base.uma.is_race_turn(self.base.turn) && colors.iter().all(|&raw| raw == 0);
+            if !race_zero_placeholder {
+                for (slot, &raw) in self.uaf.training_color.iter_mut().zip(colors) {
+                    let idx = match raw {
+                        1..=3 => (raw - 1) as usize,
+                        other => bail!("uaf_trainingColor 编码非法: {other}（应为 1..=3）"),
+                    };
+                    *slot = Color::from_index(idx)?;
+                }
             }
         }
 

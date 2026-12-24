@@ -180,6 +180,32 @@ fn decide_frame_inner(
         UafGame::from_frame_json_with_skill_eval(frame_json, &status, params, data, &config.skill_eval)?;
     let view = game.view();
     let trainer = UafTrainer::with_distilled(config.clone(), distilled);
+    let actions = game.list_actions()?;
+
+    // 生涯/URA 比赛回合无训练动作可选，直接返回比赛回合空候选信封，避免搜索阶段报错
+    if actions.is_empty() {
+        return Ok(DecisionEnvelope {
+            turn: status.turn,
+            scenario: SCENARIO_KEY,
+            decision_kind: "race",
+            action_index: 0,
+            score: 0.0,
+            candidate_scores: &[],
+            candidate_descriptions: &[],
+            candidate_n: 0,
+            scenario_extra: json!({
+                "source": "race-turn",
+                "distilled_active": trainer.has_distilled(),
+                "luck": Value::Null,
+                "xiangtan_remain": view.xiangtan_remain,
+                "buff_num": view.buff_num,
+                "color_level_total": view.color_level_total,
+                "ryoka_stage": view.ryoka_stage,
+                "ryoka_outgoing_used": view.ryoka_outgoing_used,
+            }),
+        }
+        .to_json());
+    }
 
     if config.search.search_n > 0 {
         let out = uaf_core::search::search_root_with_trainer(&game, config, &trainer, decision_seed)?;
@@ -243,7 +269,6 @@ fn decide_frame_inner(
         .to_json());
     }
 
-    let actions = game.list_actions()?;
     let raw_scores = trainer.score_actions(&game, &actions);
     let mut rng = StdRng::seed_from_u64(decision_seed);
     let action_index = trainer.select_action(&game, &actions, &mut rng)?;
@@ -358,6 +383,35 @@ mod tests {
         let distilled = Arc::new(uaf_core::heads::distilled_head::DistilledPolicy::zeros());
         let with_dist = decide_frame_with_distilled(FRAME, &params, &uaf_cfg, data, Some(distilled), 0)?;
         assert_eq!(with_dist["scenario_extra"]["distilled_active"], json!(true));
+        Ok(())
+    }
+
+    #[test]
+    fn race_turn_frame_with_zero_colors_returns_race_envelope() -> Result<()> {
+        let Some(engine_dir) = uaf_core::testing::static_data_dir() else {
+            return Ok(());
+        };
+        umaai_core::Data::init(&engine_dir)?;
+        let cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+        let race_grades = cfg.race_grades()?.to_vec();
+        let params = BaseParams {
+            extra_count: cfg.inherit().extra_count,
+            race_grades: &race_grades,
+            friend_chara_id: 0,
+            friend_first_event: 0,
+        };
+        let data = Arc::new(UafData::load(uaf_core::testing::data_dir())?);
+        let race_frame = FRAME
+            .replace("\"turn\": 31", "\"turn\": 32")
+            .replace("\"isRacing\": false", "\"isRacing\": true")
+            .replace("\"uaf_trainingColor\": [1, 1, 2, 2, 3]", "\"uaf_trainingColor\": [0, 0, 0, 0, 0]");
+        let mut uaf_cfg = UafConfig::default();
+        uaf_cfg.search.search_n = 16;
+        let value = decide_frame(&race_frame, &params, &uaf_cfg, data, 0)?;
+        assert_eq!(value["type"], json!("decision"));
+        assert_eq!(value["decision_kind"], json!("race"));
+        assert_eq!(value["scenario_extra"]["source"], json!("race-turn"));
+        assert_eq!(value["candidate_scores"], json!([]));
         Ok(())
     }
 

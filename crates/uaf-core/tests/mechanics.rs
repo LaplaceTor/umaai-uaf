@@ -5,6 +5,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use umaai::BaseParams;
+use umaai::protocol::parse_base_status;
 use umasim::game::base::BasePerson;
 use umasim::game::{Game, PersonType};
 use umasim::search::FlatSearchGame;
@@ -401,6 +403,124 @@ fn full_78_turn_fixed_seed_is_bit_deterministic() -> Result<()> {
     assert!(
         g1.uaf.total_level() > 15,
         "整局训练后竞技总等级应高于初值 15"
+    );
+    Ok(())
+}
+
+#[test]
+fn turn_65_kesshi_hint_requires_four_comp_wins_and_no_virtual_pt() -> Result<()> {
+    // 未达前 4 届综合优胜：仅干劲 +1，不发 Hint 且不发旧版虚拟 +5 PT
+    let mut game_miss = make_blank_game()?;
+    game_miss.base.turn = 65;
+    game_miss.base.uma.motivation = 3;
+    game_miss.base.uma.skill_pt = 100;
+    game_miss.base.uma.total_hints = 0;
+    game_miss.stage = Stage::End;
+    game_miss.set_rule_master(65);
+    let mut rng = StdRng::seed_from_u64(65);
+    game_miss.run_stage(&RandomTrainer, &mut rng)?;
+    assert_eq!(game_miss.base.uma.motivation, 4);
+    assert_eq!(game_miss.base.uma.skill_pt, 100, "turn=65 不应发旧版虚拟 +5 PT");
+    assert_eq!(
+        game_miss.base.uma.total_hints, 0,
+        "前 4 届未全综合优胜不应发放決死の覚悟 Hint"
+    );
+
+    // 前 4 届均 >= 12 胜：发放 1 级決死の覚悟 Hint
+    let mut game_hit = make_blank_game()?;
+    for comp in &mut game_hit.uaf.win_history[..4] {
+        *comp = [[true; 5]; 3];
+    }
+    game_hit.base.turn = 65;
+    game_hit.base.uma.motivation = 3;
+    game_hit.base.uma.skill_pt = 100;
+    game_hit.base.uma.total_hints = 0;
+    game_hit.stage = Stage::End;
+    game_hit.set_rule_master(65);
+    let mut rng2 = StdRng::seed_from_u64(65);
+    game_hit.run_stage(&RandomTrainer, &mut rng2)?;
+    assert_eq!(game_hit.base.uma.motivation, 4);
+    assert_eq!(game_hit.base.uma.skill_pt, 100);
+    assert_eq!(game_hit.base.uma.total_hints, 1);
+    Ok(())
+}
+
+#[test]
+fn restore_does_not_zero_out_noncard_friendship_from_status_persons() -> Result<()> {
+    let Some(engine_dir) = testing::static_data_dir() else {
+        return Ok(());
+    };
+    umaai_core::Data::init(&engine_dir)?;
+    let cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+    let race_grades = cfg.race_grades()?.to_vec();
+    let params = BaseParams {
+        extra_count: cfg.inherit().extra_count,
+        race_grades: &race_grades,
+        friend_chara_id: 9044,
+        friend_first_event: 0,
+    };
+    let data = Arc::new(UafData::load(testing::data_dir())?);
+    // 验证 data/cardSkillPool.json 已被自动加载且包含 UAF 固定技能
+    assert!(!data.skill_pool().is_empty(), "仓库 data/cardSkillPool.json 应已加载");
+
+    // 9 人头数组里槽 6（理事长）=65、槽 7（记者）=70，而顶层 friendship_noncard_* 为 0
+    let frame = r#"{
+        "baseGame": {
+            "scenarioId": 7,
+            "umaId": 100101,
+            "umaStar": 3,
+            "turn": 25,
+            "vital": 80,
+            "maxVital": 100,
+            "motivation": 3,
+            "fiveStatus": [400, 300, 300, 200, 200],
+            "fiveStatusLimit": [2200, 1800, 1800, 1800, 1400],
+            "skillPt": 200,
+            "skillScore": 0,
+            "totalHints": 10,
+            "trainLevelCount": [0, 0, 0, 0, 0],
+            "failureRateBias": 0,
+            "isIll": false,
+            "isQieZhe": false,
+            "isAiJiao": false,
+            "zhongMaBlueCount": [15, 3, 0, 0, 0],
+            "isRacing": false,
+            "cardId": [302424, 302464, 302484, 302564, 301884, 302644],
+            "lockedTrainingId": -1,
+            "friendship_noncard_yayoi": 0,
+            "friendship_noncard_reporter": 0,
+            "friend_stage": 1,
+            "friend_outgoingUsed": 0,
+            "playing_state": 1,
+            "persons": [
+                {"friendship": 60, "isHint": false},
+                {"friendship": 60, "isHint": false},
+                {"friendship": 60, "isHint": false},
+                {"friendship": 60, "isHint": false},
+                {"friendship": 60, "isHint": false},
+                {"friendship": 60, "isHint": false},
+                {"friendship": 65, "isHint": false},
+                {"friendship": 70, "isHint": false}
+            ]
+        }
+    }"#;
+    let status = parse_base_status(frame)?;
+    let (game, _) = UafGame::from_frame_json(frame, &status, &params, data)?;
+    let yayoi = game
+        .persons
+        .iter()
+        .find(|p| p.person_type == PersonType::Yayoi)
+        .expect("应含理事长人头");
+    let reporter = game
+        .persons
+        .iter()
+        .find(|p| p.person_type == PersonType::Reporter)
+        .expect("应含记者人头");
+    assert_eq!(yayoi.friendship, 65, "槽 6 理事长羁绊不应被 0 覆写");
+    assert_eq!(reporter.friendship, 70, "槽 7 记者羁绊不应被 0 覆写");
+    assert!(
+        game.uaf.skill_pool_prior.is_some(),
+        "接入 cardSkillPool.json 后应构造动态卡组技能池先验"
     );
     Ok(())
 }

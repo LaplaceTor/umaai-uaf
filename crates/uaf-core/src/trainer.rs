@@ -57,6 +57,19 @@ impl UafTrainer {
         &self.config
     }
 
+    /// 计算给定终局局面的综合评分（使用训练员持有的 `skill_eval` 配置）
+    pub fn terminal_score(&self, game: &UafGame) -> Result<f64> {
+        crate::skill_eval::terminal_score(game, &self.config.skill_eval)
+    }
+
+    /// 克隆训练员配置并覆写单候选搜索预算 `search_n`
+    #[must_use]
+    pub fn config_with_search_n(&self, search_n: usize) -> UafConfig {
+        let mut cfg = self.config.clone();
+        cfg.search.search_n = search_n;
+        cfg
+    }
+
     /// 是否已挂载蒸馏残差头
     #[must_use]
     pub fn has_distilled(&self) -> bool {

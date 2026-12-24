@@ -197,8 +197,11 @@ impl UafGame {
             }
         }
 
-        // Hint 触发判定（黄 Buff 生效时全员强制亮红点）
+        // Hint 触发判定（黄 Buff 生效时全员强制亮红点；常规读取引擎 constants.base_hint_rate）
         let yellow_buff = self.uaf.buff_num[2] > 0;
+        let base_hint_rate = umaai_core::Data::get()
+            .map_or(0.06, |d| d.consts.base_hint_rate / 100.0)
+            .clamp(0.0, 1.0);
         for train in 0..5 {
             for &pid in &self.base.distribution[train] {
                 let Ok(idx) = usize::try_from(pid) else {
@@ -219,7 +222,7 @@ impl UafGame {
                         .deck
                         .get(idx)
                         .map_or(0, |c| c.card_value().hint_prob_increase);
-                    let prob = (0.06 * (1.0 + 0.01 * f64::from(inc))).clamp(0.0, 1.0);
+                    let prob = (base_hint_rate * (1.0 + 0.01 * f64::from(inc))).clamp(0.0, 1.0);
                     rng.random_bool(prob)
                 };
                 if let Some(p) = self.persons.get_mut(idx) {

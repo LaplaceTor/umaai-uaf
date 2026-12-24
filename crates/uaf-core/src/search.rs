@@ -29,7 +29,6 @@ use umasim::search::{
 use crate::UafConfig;
 use crate::config::ApexConfig;
 use crate::game::{Action, UafGame};
-use crate::skill_eval;
 use crate::trainer::UafTrainer;
 
 pub use trainer::SearchTrainer;
@@ -165,7 +164,7 @@ pub fn rollout_once(
     while branch.next() {
         branch.run_stage(trainer, &mut decision)?;
     }
-    skill_eval::terminal_score(&branch, &trainer.config().skill_eval)
+    trainer.terminal_score(&branch)
 }
 
 /// 在给定局面上运行 `RACE + APEX`（使用默认纯手写启发式作 Rollout 策略）
@@ -488,8 +487,7 @@ pub fn search_example_with_trainer(
     trainer: &UafTrainer,
     seed: u64,
 ) -> Result<SearchExample> {
-    let mut uaf_cfg = trainer.config().clone();
-    uaf_cfg.search.search_n = config.search_n;
+    let uaf_cfg = trainer.config_with_search_n(config.search_n);
     let out = search_root_with_trainer(game, &uaf_cfg, trainer, seed)?;
     Ok(SearchExample {
         best_action: out.best_action,

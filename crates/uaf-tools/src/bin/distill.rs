@@ -36,6 +36,7 @@ struct DistillCandSample {
 
 #[derive(Serialize)]
 struct DistillDecisionSample {
+    deck: String,
     seed: u64,
     turn: i32,
     best_idx: usize,
@@ -51,6 +52,7 @@ fn main() -> Result<()> {
     let mut seed: u64 = 20261223;
     let mut out_path = PathBuf::from("data/distill_samples.jsonl");
     let mut no_distilled = false;
+    let mut decks_spec: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -82,6 +84,9 @@ fn main() -> Result<()> {
             "--no-distilled" => {
                 no_distilled = true;
             }
+            "--decks" => {
+                decks_spec = Some(args.next().ok_or_else(|| anyhow!("--decks 需要预设列表或 all"))?);
+            }
             other => return Err(anyhow!("未知参数: {other}")),
         }
     }
@@ -103,12 +108,29 @@ fn main() -> Result<()> {
     }
     let file = File::create(&out_path).with_context(|| format!("创建输出文件失败: {}", out_path.display()))?;
     let mut writer = BufWriter::new(file);
+    let presets = match decks_spec {
+        Some(ref spec) => uaf_tools::parse_deck_presets(spec)?,
+        None => Vec::new(),
+    };
+    if !presets.is_empty() {
+        let names: Vec<&str> = presets.iter().map(|p| p.name).collect();
+        eprintln!("[distill] multi-deck mode: {} (total games={})", names.join(","), games);
+    }
+
     let mut total_samples: usize = 0;
     let mut ess_warnings: usize = 0;
 
     for g in 0..games {
         let game_seed = seed.wrapping_add(g as u64);
-        let mut game = build_game(&cfg, data.clone())?;
+        let (deck_name, game_cfg) = if presets.is_empty() {
+            ("default".to_string(), cfg.clone())
+        } else {
+            let preset = presets[g % presets.len()];
+            let mut c = cfg.clone();
+            c.sim.cards = preset.cards.to_vec();
+            (preset.name.to_string(), c)
+        };
+        let mut game = build_game(&game_cfg, data.clone())?;
         game.set_rule_master(game_seed);
         let mut decision = StdRng::seed_from_u64(game_seed ^ 0xDEAD_BEEF_1234_5678);
 
@@ -177,6 +199,7 @@ fn main() -> Result<()> {
 
                     if candidates.len() >= 2 {
                         let record = DistillDecisionSample {
+                            deck: deck_name.clone(),
                             seed: game_seed,
                             turn: game.turn(),
                             best_idx: remapped_best_idx,

@@ -256,9 +256,13 @@ impl UafGame {
             }
             65 => {
                 self.base.uma.add_motivation(1);
-                self.base.uma.skill_pt += 5;
-                // S9 后固定剧本 Hint（決死の覚悟 Lv1）
-                self.base.uma.total_hints += 1;
+                // S9 后剧本事件：前 4 届运动会均综合优胜（>=12 胜）时发放「決死の覚悟」Lv1 Hint
+                let four_comp_won = self.uaf.win_history[..4].iter().all(|comp| {
+                    comp.iter().flat_map(|c| c.iter()).filter(|&&w| w).count() >= 12
+                });
+                if four_comp_won {
+                    self.base.uma.total_hints += 1;
+                }
             }
             71 => {
                 self.run_competition(4)?;
