@@ -87,5 +87,5 @@
 ## 7. 搜索与蒸馏范式（目标生产配置）
 
 - **技能池估值**：`pt_favor_rate = 1.0`；`Game::score_parts` 通过 `data/cardSkillPool.json`（含 UAF `scenarioFixedSkills["7"]`）构造卡组级两段凹函数技能池先验（针对 UAF `3.5K–4.5K` 真实终局 PT 拟合：`knee_ratio = 0.33, k_hi = 1.77, k_lo = 1.28, tail_slope = 0.10`），在线模式结合真机 `skillHints` 实时修正。
-- **搜索**：`scheme = "race"` + `[search.apex] enabled = true`（`temperature = 1500.0, ref_score = 37000.0, min_ess_ratio = 0.15`）；峰值回合（合法动作数 `> coarse_threshold`）走两阶段 CRN 粗筛并强制保送 argmax；均值与标准差直接取 `UafTerminal` 原始终局分。
+- **搜索**：`scheme = "race"` + `[search.apex] enabled = true`（`temperature = 1500.0, ref_score = 37000.0, min_ess_ratio = 0.15`）；峰值回合（合法动作数 `> coarse_threshold = 10`）先经蒸馏先验预剪（`coarse_prefilter = 16`）再走两阶段 CRN 粗筛（`coarse_n = 24, coarse_keep = 6`）并强制保送 `policy_argmax`；均值与标准差直接取 `UafTerminal` 原始终局分。
 - **蒸馏**：单头纯栈 `DistilledPolicy`（`27×21` v4 特征、32 隐单元、1,921 `f32`、`clamp(±1500)`，`data/distilled_apex.toml`），经 4 卡组两轮 APEX ExIt（Mean Head 暖启）+ `rl_sample` 纯高 $K$ PKPO（`K = 16`）训练落盘。

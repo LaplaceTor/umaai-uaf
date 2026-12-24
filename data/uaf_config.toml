@@ -6,10 +6,12 @@ use_distilled = true
 [search]
 scheme = "race"
 search_n = 8192
-# 峰值回合合法动作超过该阈值时，先做低预算全量 CRN 粗筛并保送 argmax
-coarse_threshold = 20
-coarse_n = 48
-coarse_keep = 14
+# 峰值回合合法动作超过该阈值时，先做低预算 CRN 粗筛并保送 argmax
+coarse_threshold = 10
+# 粗筛前按策略分（手写 + 蒸馏）预剪上限（仅在蒸馏头启用时生效；0 = 关闭；必保送 policy_argmax）
+coarse_prefilter = 16
+coarse_n = 24
+coarse_keep = 6
 # 中选动作独立无偏重评样本数（0 = 关闭；>0 时用独立种子对中选动作重跑以消除 selection bias）
 unbiased_eval_n = 0
 

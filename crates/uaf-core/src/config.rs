@@ -52,6 +52,8 @@ pub struct SearchScopeConfig {
     pub search_n: usize,
     /// 合法动作数超过此阈值时启用两阶段 CRN 粗筛
     pub coarse_threshold: usize,
+    /// 两阶段粗筛前的策略先验预剪上限（0 = 关闭预剪，全量进入粗筛；必保送 `policy_argmax`）
+    pub coarse_prefilter: usize,
     /// 两阶段粗筛每候选样本数
     pub coarse_n: usize,
     /// 两阶段粗筛保留进入精筛的候选上限
@@ -155,6 +157,7 @@ pub struct SearchScopeConfigOverlay {
     scheme: Option<SearchSchemeKind>,
     search_n: Option<usize>,
     coarse_threshold: Option<usize>,
+    coarse_prefilter: Option<usize>,
     coarse_n: Option<usize>,
     coarse_keep: Option<usize>,
     unbiased_eval_n: Option<usize>,
@@ -222,6 +225,9 @@ impl OverlayConfig for UafConfig {
             }
             if let Some(th) = s.coarse_threshold {
                 self.search.coarse_threshold = th;
+            }
+            if let Some(pf) = s.coarse_prefilter {
+                self.search.coarse_prefilter = pf;
             }
             if let Some(cn) = s.coarse_n {
                 self.search.coarse_n = cn;
@@ -458,9 +464,10 @@ impl Default for UafConfig {
             search: SearchScopeConfig {
                 scheme: SearchSchemeKind::Race,
                 search_n: 8192,
-                coarse_threshold: 20,
-                coarse_n: 48,
-                coarse_keep: 14,
+                coarse_threshold: 10,
+                coarse_prefilter: 16,
+                coarse_n: 24,
+                coarse_keep: 6,
                 unbiased_eval_n: 0,
                 apex: ApexConfig {
                     enabled: true,

@@ -13,7 +13,7 @@ use umasim::game::{
     TrainingValueSource, Uma, sample_bucket,
 };
 
-use super::{Action, Stage, UafGame, UafState, Xiangtan};
+use super::{Action, MAX_ACTION_TYPE, Stage, UafGame, UafState};
 use crate::MAX_TURN;
 
 impl TrainingValueSource for UafGame {
@@ -77,24 +77,9 @@ impl Game for UafGame {
     }
 
     fn list_actions(&self) -> Result<Vec<Self::Action>> {
-        if self.base.uma.is_race_turn(self.base.turn) {
-            return Ok(Vec::new());
-        }
-        let mut actions = Vec::with_capacity(44);
-        for xiangtan in Xiangtan::ALL {
-            for train in 0..5u8 {
-                let act = Action::Train { train, xiangtan };
-                if self.is_action_legal(act) {
-                    actions.push(act);
-                }
-            }
-        }
-        for act in [Action::Rest, Action::Outgoing, Action::Race, Action::Clinic] {
-            if self.is_action_legal(act) {
-                actions.push(act);
-            }
-        }
-        Ok(actions)
+        let mut buf = [Action::Rest; MAX_ACTION_TYPE];
+        let len = self.list_actions_into(&mut buf);
+        Ok(buf[..len].to_vec())
     }
 
     fn generate_events(&self, rng: &mut impl Rng) -> Vec<EventData> {
@@ -157,20 +142,7 @@ impl Game for UafGame {
     }
 
     fn apply_event(&mut self, event: &EventData, choice: usize, rng: &mut impl Rng) -> Result<()> {
-        if let Some(result) = self.base.apply_base_event(event, choice, rng) {
-            self.base.uma.update_flags(&result);
-            if result.value.friendship != 0
-                && let Some(pid) = self.base.event_person_target(event, &self.persons)
-            {
-                self.add_jiban(pid, result.value.friendship);
-            }
-            for stat in &mut self.base.uma.five_status {
-                if *stat > 1200 {
-                    *stat = (*stat / 2) * 2;
-                }
-            }
-        }
-        Ok(())
+        self.apply_event_ref(event, None, choice, rng)
     }
 
     fn persons(&self) -> &[Self::Person] {

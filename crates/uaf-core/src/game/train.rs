@@ -5,12 +5,38 @@ use rand::Rng;
 use umasim::game::{Game, PersonType};
 
 use super::distribute::RYOKA_CHARA_ID;
+use super::event::cached_event_data;
 use super::{Color, UafGame, UafState, Xiangtan};
 
 /// 1..=5 同色连击基础体力消耗表（3 连击与 4 连击同为 17，5 连击为 18）
 const LINK_VITAL_COST: [i32; 6] = [15, 15, 16, 17, 17, 18];
 /// 灵感效率折算系数（对齐 `umaai-matsuri`：`0.92`，抵消单技能满 Lv5 重复抽中损耗）
 const HINT_EFFICIENCY: f64 = 0.92;
+
+/// 当回合与三色配置无关的训练预计算底座（每决策点计算 1 次，供全部相谈候选共用，零堆分配）
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TurnTrainingBase {
+    pub(crate) uaf_training_bonus: i32,
+    pub(crate) uaf_mul: f64,
+    pub(crate) card_mul: [f64; 5],
+    pub(crate) bonuses: [[i32; 6]; 5],
+    pub(crate) wiz_vital_bonuses: [i32; 5],
+    pub(crate) vital_cost_muls: [f64; 5],
+    pub(crate) fail_rate: [i32; 5],
+    pub(crate) level_gain: [i32; 5],
+    pub(crate) shining_num: [u8; 5],
+    pub(crate) uma_mul: [f64; 6],
+    pub(crate) is_xiahesu: bool,
+    pub(crate) training_locked: bool,
+}
+
+/// 单个训练位在指定三色配置下的收益与体力预览（纯栈轻量结果，供打分与特征提取单趟复用）
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SingleTrainPreview {
+    pub(crate) train_value: [i32; 6],
+    pub(crate) train_value_lower: [i32; 6],
+    pub(crate) vital_change: i32,
+}
 
 /// 当回合 5 项训练的只读预览快照（供决策、估值、CLI 面板与结算共用）
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -149,29 +175,33 @@ impl UafGame {
         total
     }
 
-    /// 在指定 5 槽颜色配置下预览全部 5 项训练的收益、体力、失败率与等级增量（纯只读，无突变）
+    /// 统计当回合 5 项训练与颜色无关的卡片乘子、彩圈、等级增量与失败率（每决策点调用 1 次）
     #[must_use]
-    pub fn preview_training_with_colors(&self, colors: [Color; 5]) -> TrainingPreview {
-        let mut preview = TrainingPreview {
-            uaf_training_bonus: self.uaf_training_bonus(),
-            ..TrainingPreview::default()
+    pub(crate) fn build_turn_training_base(&self) -> TurnTrainingBase {
+        let uaf_training_bonus = self.uaf_training_bonus();
+        let uaf_mul = 1.0 + 0.01 * f64::from(uaf_training_bonus);
+        let is_xiahesu = UafState::is_xiahesu(self.base.turn);
+        let training_locked = self.uaf.locked_training.is_some();
+        let fail_bias = if self.base.uma.flags.good_trainer {
+            -2
+        } else if self.base.uma.flags.bad_trainer {
+            2
+        } else {
+            0
         };
+        let x0 = f64::from(self.data.fail_rate_basic) * 0.1;
+        let dif = (x0 - f64::from(self.base.uma.vital)).max(0.0);
+        let fail_base = (0.025 * dif * dif + 1.25 * dif).clamp(0.0, 99.0);
+        let not_train_bonus = if self.uaf.last_turn_not_train { 3 } else { 0 };
+        let mot_diff = f64::from(self.base.uma.motivation - 3);
 
-        let mut color_counts = [0usize; 3];
-        for c in colors {
-            color_counts[c.as_index()] += 1;
-        }
-
-        // 第一遍：统计各训练位人头、彩圈、Link 数、等级增量与卡片乘子参数
-        // 拆开编成支援卡人数（+5% 人数训练倍率）与参加サポカ数（含编成外非卡凉花，查等级增量表）
-        let mut support_card_nums = [0usize; 5];
-        let mut xunlians = [0i32; 5];
-        let mut ganjings = [0i32; 5];
-        let mut youqing_muls = [1.0f64; 5];
+        let mut card_mul = [1.0f64; 5];
         let mut bonuses = [[0i32; 6]; 5];
         let mut wiz_vital_bonuses = [0i32; 5];
-        let mut fail_rate_muls = [1.0f64; 5];
         let mut vital_cost_muls = [1.0f64; 5];
+        let mut fail_rate = [0i32; 5];
+        let mut level_gain = [0i32; 5];
+        let mut shining_num = [0u8; 5];
 
         for train in 0..5 {
             let heads = self
@@ -182,8 +212,13 @@ impl UafGame {
                 .unwrap_or(&[]);
             let mut support_card_num = 0usize;
             let mut level_card_num = 0usize;
-            let mut shining_num = 0u8;
+            let mut sh = 0u8;
             let mut link_num = 0i32;
+            let mut xunlian = 0i32;
+            let mut ganjing = 0i32;
+            let mut youqing_mul = 1.0f64;
+            let mut fail_rate_mul = 1.0f64;
+            let mut vital_cost_mul = 1.0f64;
 
             for &pid in heads {
                 let Ok(idx) = usize::try_from(pid) else {
@@ -201,17 +236,17 @@ impl UafGame {
                     support_card_num += 1;
                     level_card_num += 1;
                     let eff = card.calc_training_effect(self, train as i32);
-                    xunlians[train] += eff.xunlian;
-                    ganjings[train] += eff.ganjing;
+                    xunlian += eff.xunlian;
+                    ganjing += eff.ganjing;
                     for (slot, &b) in bonuses[train].iter_mut().zip(&eff.bonus) {
                         *slot += b;
                     }
-                    fail_rate_muls[train] *= 1.0 - 0.01 * f64::from(eff.fail_rate_drop);
-                    vital_cost_muls[train] *= 1.0 - 0.01 * f64::from(eff.vital_cost_drop);
+                    fail_rate_mul *= 1.0 - 0.01 * f64::from(eff.fail_rate_drop);
+                    vital_cost_mul *= 1.0 - 0.01 * f64::from(eff.vital_cost_drop);
 
                     if self.is_shining_at(idx, train) {
-                        shining_num += 1;
-                        youqing_muls[train] *= 1.0 + 0.01 * f64::from(eff.youqing);
+                        sh += 1;
+                        youqing_mul *= 1.0 + 0.01 * f64::from(eff.youqing);
                         if train == 4 {
                             wiz_vital_bonuses[train] += eff.wiz_vital_bonus;
                         }
@@ -223,153 +258,183 @@ impl UafGame {
                 }
             }
 
-            support_card_nums[train] = support_card_num;
-            preview.shining_num[train] = shining_num;
+            let mot_factor = 1.0 + 0.1 * mot_diff * (1.0 + 0.01 * f64::from(ganjing));
+            card_mul[train] = (1.0 + 0.05 * support_card_num as f64)
+                * (1.0 + 0.01 * f64::from(xunlian))
+                * mot_factor
+                * youqing_mul;
+            vital_cost_muls[train] = vital_cost_mul;
+            shining_num[train] = sh;
 
             let base_gain = 3 + self.data.card_num_level_bonus[level_card_num.min(5)];
-            let shining_scaled = if shining_num > 0 {
-                base_gain * 2
-            } else {
-                base_gain
-            };
-            let not_train_bonus = if self.uaf.last_turn_not_train { 3 } else { 0 };
-            preview.level_gain[train] = shining_scaled + link_num + not_train_bonus;
+            let shining_scaled = if sh > 0 { base_gain * 2 } else { base_gain };
+            level_gain[train] = shining_scaled + link_num + not_train_bonus;
+
+            let f = fail_base * fail_rate_mul;
+            fail_rate[train] = (f.round() as i32 + fail_bias).clamp(0, 100);
         }
 
-        let is_xiahesu = UafState::is_xiahesu(self.base.turn);
-        let link_bonus_table = if is_xiahesu {
+        let mut uma_mul = [1.0f64; 6];
+        for (slot, &bonus) in uma_mul.iter_mut().take(5).zip(&self.base.uma.five_status_bonus) {
+            *slot = 1.0 + 0.01 * f64::from(bonus);
+        }
+
+        TurnTrainingBase {
+            uaf_training_bonus,
+            uaf_mul,
+            card_mul,
+            bonuses,
+            wiz_vital_bonuses,
+            vital_cost_muls,
+            fail_rate,
+            level_gain,
+            shining_num,
+            uma_mul,
+            is_xiahesu,
+            training_locked,
+        }
+    }
+
+    /// 基于已预计算的 [`TurnTrainingBase`] 计算单个训练位在指定颜色与色数下的收益与体力变化
+    #[inline]
+    #[must_use]
+    pub(crate) fn preview_single_train(
+        &self,
+        base: &TurnTrainingBase,
+        train: usize,
+        colors: [Color; 5],
+        color_counts: [usize; 3],
+    ) -> SingleTrainPreview {
+        let color = colors[train].as_index();
+        // 存在训练限制时不触发同色 Link 训练（强制单训口径 color_num = 1）
+        let color_num = if base.training_locked {
+            1
+        } else {
+            color_counts[color].min(5)
+        };
+        let level = if base.is_xiahesu {
+            4
+        } else {
+            UafState::convert_training_level(self.uaf.training_level[color][train])
+        };
+        let basic = self.data.training_basic_value[color][train][level];
+        let card_mul = base.card_mul[train];
+
+        // 同色连击附加基础值：副属性 floor((link_lv + 1) / 2)（夏合宿全设施强制 Lv5 → 3），连击 SP 为 color_num
+        let mut link_add = [0i32; 6];
+        if color_num >= 2 {
+            for (i, slot) in link_add.iter_mut().enumerate().take(5) {
+                if i != train && colors[i].as_index() == color {
+                    *slot = if base.is_xiahesu {
+                        3
+                    } else {
+                        let splevel = self.uaf.training_level[color][i];
+                        if splevel < 30 {
+                            1
+                        } else if splevel < 50 {
+                            2
+                        } else {
+                            3
+                        }
+                    };
+                }
+            }
+            link_add[5] = color_num as i32;
+        }
+
+        let link_bonus_table = if base.is_xiahesu {
             &self.data.link_num_bonus_xiahesu
         } else {
             &self.data.link_num_bonus
         };
-        let uaf_mul = 1.0 + 0.01 * f64::from(preview.uaf_training_bonus);
-        let fail_bias = if self.base.uma.flags.good_trainer {
-            -2
-        } else if self.base.uma.flags.bad_trainer {
-            2
+        let link_mul = if color_num >= 2 {
+            1.0 + 0.01 * f64::from(link_bonus_table[color_num])
         } else {
-            0
+            1.0
         };
-        let x0 = f64::from(self.data.fail_rate_basic) * 0.1;
+        let red_mul = if self.uaf.buff_num[1] > 0 {
+            1.0 + 0.01 * f64::from(self.data.red_buff_bonus[color_num])
+        } else {
+            1.0
+        };
+        let blue_buff = self.uaf.buff_num[0] > 0;
+        let bonus_row = &base.bonuses[train];
 
-        // 第二遍：计算 5 项训练的上下层收益、体力变化与失败率
-        let training_locked = self.uaf.locked_training.is_some();
-        for train in 0..5 {
-            let color = colors[train].as_index();
-            // 存在训练限制时不触发同色 Link 训练（强制单训口径 color_num = 1）
-            let color_num = if training_locked {
-                1
+        let mut lower = [0i32; 6];
+        let mut val = [0i32; 6];
+        for i in 0..6 {
+            // 先计算未截断下层值与含连击的合计基础值；0 起步连击副属性不吃支援卡 bonus 与成长率
+            let (lower_raw_capped, raw_f) = if basic[i] > 0 {
+                let uma_mul = base.uma_mul[i];
+                let base_lower = basic[i] + bonus_row[i];
+                let lower_f = f64::from(base_lower) * card_mul * uma_mul;
+                let lower_capped = (lower_f.floor() as i32).clamp(0, 100);
+                let total_base_f = f64::from(base_lower + link_add[i]) * card_mul * uma_mul;
+                (lower_capped, total_base_f)
+            } else if link_add[i] > 0 {
+                (0, f64::from(link_add[i]) * card_mul)
             } else {
-                color_counts[color].min(5)
+                (0, 0.0)
             };
-            let level = if is_xiahesu {
-                4
-            } else {
-                UafState::convert_training_level(self.uaf.training_level[color][train])
-            };
-            let basic = self.data.training_basic_value[color][train][level];
 
-            let mot_factor = 1.0
-                + 0.1
-                    * f64::from(self.base.uma.motivation - 3)
-                    * (1.0 + 0.01 * f64::from(ganjings[train]));
-            let card_mul = (1.0 + 0.05 * support_card_nums[train] as f64)
-                * (1.0 + 0.01 * f64::from(xunlians[train]))
-                * mot_factor
-                * youqing_muls[train];
-
-            // 同色连击附加基础值：副属性 floor((link_lv + 1) / 2)（夏合宿全设施强制 Lv5 → 3），连击 SP 为 color_num
-            let mut link_add = [0i32; 6];
-            if color_num >= 2 {
-                for (i, slot) in link_add.iter_mut().enumerate().take(5) {
-                    if i != train && colors[i].as_index() == color {
-                        *slot = if is_xiahesu {
-                            3
-                        } else {
-                            let splevel = self.uaf.training_level[color][i];
-                            if splevel < 30 {
-                                1
-                            } else if splevel < 50 {
-                                2
-                            } else {
-                                3
-                            }
-                        };
-                    }
-                }
-                link_add[5] = color_num as i32;
+            // 连击倍率、大会胜场加成与红 Buff 统一浮点连乘，之后叠加蓝 Buff
+            let mut fval = raw_f * base.uaf_mul;
+            if i == train {
+                fval *= link_mul * red_mul;
             }
-
-            let link_mul = if color_num >= 2 {
-                1.0 + 0.01 * f64::from(link_bonus_table[color_num])
-            } else {
-                1.0
-            };
-            let red_mul = if self.uaf.buff_num[1] > 0 {
-                1.0 + 0.01 * f64::from(self.data.red_buff_bonus[color_num])
-            } else {
-                1.0
-            };
-
-            let mut lower = [0i32; 6];
-            let mut val = [0i32; 6];
-            for i in 0..6 {
-                // 先计算未截断下层值与含连击的合计基础值；0 起步连击副属性不吃支援卡 bonus 与成长率
-                let (lower_raw_capped, raw_f) = if basic[i] > 0 {
-                    let uma_mul = if i < 5 {
-                        1.0 + 0.01 * f64::from(self.base.uma.five_status_bonus[i])
-                    } else {
-                        1.0
-                    };
-                    let base_lower = basic[i] + bonuses[train][i];
-                    let lower_f = f64::from(base_lower) * card_mul * uma_mul;
-                    let lower_capped = (lower_f.floor() as i32).clamp(0, 100);
-                    let total_base_f = f64::from(base_lower + link_add[i]) * card_mul * uma_mul;
-                    (lower_capped, total_base_f)
-                } else if link_add[i] > 0 {
-                    (0, f64::from(link_add[i]) * card_mul)
+            if blue_buff {
+                if i < 5 {
+                    fval += f64::from(base.level_gain[i] / 2 + 1);
                 } else {
-                    (0, 0.0)
-                };
-
-                // 连击倍率、大会胜场加成与红 Buff 统一浮点连乘，之后叠加蓝 Buff
-                let mut fval = raw_f * uaf_mul;
-                if i == train {
-                    fval *= link_mul * red_mul;
+                    fval += 20.0;
                 }
-                if self.uaf.buff_num[0] > 0 {
-                    if i < 5 {
-                        fval += f64::from(preview.level_gain[i] / 2 + 1);
-                    } else {
-                        fval += 20.0;
-                    }
-                }
-
-                // 下层独立 100 封顶（1200+ 偶数对齐），下层溢出自动并入上层，上层再独立 100 封顶
-                let lower_real = self.calculate_real_status_gain(i, lower_raw_capped);
-                let upper = (fval.floor() as i32 - lower_real).clamp(0, 100);
-                let tot = lower_real + upper;
-                lower[i] = lower_real;
-                val[i] = self.calculate_real_status_gain(i, tot);
             }
-            preview.train_value_lower[train] = lower;
-            preview.train_value[train] = val;
 
-            // 体力消耗（UAF 训练不回体力；1..=5 连击基础消耗分别为 15/16/17/17/18）
-            let vital_cost_basic = (LINK_VITAL_COST[color_num] - wiz_vital_bonuses[train]).max(0);
-            let raw_vital_change =
-                -((f64::from(vital_cost_basic) * vital_cost_muls[train]).floor() as i32);
-            preview.vital_change[train] = raw_vital_change.clamp(
-                -self.base.uma.vital,
-                self.base.uma.max_vital - self.base.uma.vital,
-            );
-
-            // 失败率二次公式
-            let dif = (x0 - f64::from(self.base.uma.vital)).max(0.0);
-            let f = (0.025 * dif * dif + 1.25 * dif).clamp(0.0, 99.0) * fail_rate_muls[train];
-            preview.fail_rate[train] = (f.round() as i32 + fail_bias).clamp(0, 100);
+            // 下层独立 100 封顶（1200+ 偶数对齐），下层溢出自动并入上层，上层再独立 100 封顶
+            let lower_real = self.calculate_real_status_gain(i, lower_raw_capped);
+            let upper = (fval.floor() as i32 - lower_real).clamp(0, 100);
+            let tot = lower_real + upper;
+            lower[i] = lower_real;
+            val[i] = self.calculate_real_status_gain(i, tot);
         }
 
+        // 体力消耗（UAF 训练不回体力；1..=5 连击基础消耗分别为 15/16/17/17/18）
+        let vital_cost_basic = (LINK_VITAL_COST[color_num] - base.wiz_vital_bonuses[train]).max(0);
+        let raw_vital_change =
+            -((f64::from(vital_cost_basic) * base.vital_cost_muls[train]).floor() as i32);
+        let vital_change = raw_vital_change.clamp(
+            -self.base.uma.vital,
+            self.base.uma.max_vital - self.base.uma.vital,
+        );
+
+        SingleTrainPreview {
+            train_value: val,
+            train_value_lower: lower,
+            vital_change,
+        }
+    }
+
+    /// 在指定 5 槽颜色配置下预览全部 5 项训练的收益、体力、失败率与等级增量（纯只读，无突变）
+    #[must_use]
+    pub fn preview_training_with_colors(&self, colors: [Color; 5]) -> TrainingPreview {
+        let base = self.build_turn_training_base();
+        let mut color_counts = [0usize; 3];
+        for c in colors {
+            color_counts[c.as_index()] += 1;
+        }
+        let mut preview = TrainingPreview {
+            uaf_training_bonus: base.uaf_training_bonus,
+            fail_rate: base.fail_rate,
+            level_gain: base.level_gain,
+            shining_num: base.shining_num,
+            ..TrainingPreview::default()
+        };
+        for train in 0..5 {
+            let single = self.preview_single_train(&base, train, colors, color_counts);
+            preview.train_value[train] = single.train_value;
+            preview.train_value_lower[train] = single.train_value_lower;
+            preview.vital_change[train] = single.vital_change;
+        }
         preview
     }
 
@@ -389,8 +454,8 @@ impl UafGame {
         ensure!(train < 5, "训练下标越界: {train}");
         self.uaf.apply_xiangtan(xiangtan)?;
 
-        let preview = self.preview_training();
-        let fail_rate = preview.fail_rate[train];
+        let base = self.build_turn_training_base();
+        let fail_rate = base.fail_rate[train];
         let failed = fail_rate > 0 && rng.random_range(0..100) < fail_rate;
 
         if failed {
@@ -407,52 +472,67 @@ impl UafGame {
                 self.base.uma.add_motivation(-1);
             }
         } else {
-            let val = preview.train_value[train];
+            let colors = self.uaf.training_color;
+            let mut color_counts = [0usize; 3];
+            for c in colors {
+                color_counts[c.as_index()] += 1;
+            }
+            let single = self.preview_single_train(&base, train, colors, color_counts);
+            let val = single.train_value;
             for (i, &delta) in val.iter().enumerate().take(5) {
                 self.add_uaf_status(i, delta);
             }
             self.base.uma.skill_pt += val[5];
-            self.add_vital(preview.vital_change[train]);
+            self.add_vital(single.vital_change);
 
             // 同色所有训练位同步提升竞技等级（封顶 100；存在训练限制时禁 Link，仅提升当前训练位）
-            let sel_color = self.uaf.training_color[train].as_index();
+            let sel_color = colors[train].as_index();
             if self.uaf.locked_training.is_some() {
                 let next = (i32::from(self.uaf.training_level[sel_color][train])
-                    + preview.level_gain[train])
+                    + base.level_gain[train])
                     .min(100);
                 self.uaf.training_level[sel_color][train] = next as u8;
             } else {
                 for i in 0..5 {
-                    if self.uaf.training_color[i].as_index() == sel_color {
+                    if colors[i].as_index() == sel_color {
                         let next = (i32::from(self.uaf.training_level[sel_color][i])
-                            + preview.level_gain[i])
+                            + base.level_gain[i])
                             .min(100);
                         self.uaf.training_level[sel_color][i] = next as u8;
                     }
                 }
             }
 
-            // 人头羁绊、凉花点击与 Hint 结算
-            let heads = self
-                .base
-                .distribution
-                .get(train)
-                .cloned()
-                .unwrap_or_default();
-            let mut hint_candidates = Vec::new();
+            // 人头羁绊、凉花点击与 Hint 结算（纯栈缓冲，零 Vec 分配）
+            let mut heads_buf = [0i32; 8];
+            let mut heads_len = 0usize;
+            if let Some(heads) = self.base.distribution.get(train) {
+                for &pid in heads.iter().take(heads_buf.len()) {
+                    heads_buf[heads_len] = pid;
+                    heads_len += 1;
+                }
+            }
+            let mut hint_candidates = [0usize; 8];
+            let mut hint_len = 0usize;
             let mut clicked_ryoka = false;
 
-            for pid in heads {
+            for &pid in &heads_buf[..heads_len] {
                 let Ok(idx) = usize::try_from(pid) else {
                     continue;
                 };
                 let Some(person) = self.persons.get(idx) else {
                     continue;
                 };
-                match person.person_type {
+                let person_type = person.person_type;
+                let friendship = person.friendship;
+                let is_hint = person.is_hint;
+                let chara_id = person.chara_id;
+                match person_type {
                     PersonType::Card => {
-                        if person.is_hint || self.uaf.buff_num[2] > 0 {
-                            hint_candidates.push(idx);
+                        if (is_hint || self.uaf.buff_num[2] > 0) && hint_len < hint_candidates.len()
+                        {
+                            hint_candidates[hint_len] = idx;
+                            hint_len += 1;
                         }
                         self.add_jiban(idx, 7);
                     }
@@ -463,18 +543,18 @@ impl UafGame {
                         }
                     }
                     PersonType::Yayoi => {
-                        let g = Self::npc_friendship_bonus(person.friendship);
+                        let g = Self::npc_friendship_bonus(friendship);
                         self.base.uma.skill_pt += g;
                         self.add_jiban(idx, 7);
                     }
                     PersonType::Reporter => {
-                        let g = Self::npc_friendship_bonus(person.friendship);
+                        let g = Self::npc_friendship_bonus(friendship);
                         self.add_uaf_status(train, g);
                         self.add_jiban(idx, 9);
                     }
                     PersonType::Npc => {
-                        if person.chara_id == RYOKA_CHARA_ID {
-                            let g = Self::npc_friendship_bonus(person.friendship);
+                        if chara_id == RYOKA_CHARA_ID {
+                            let g = Self::npc_friendship_bonus(friendship);
                             self.base.uma.skill_pt += g;
                             self.add_jiban(idx, 7);
                         } else {
@@ -491,13 +571,12 @@ impl UafGame {
                 self.handle_ryoka_click(rng);
             }
 
-            if !hint_candidates.is_empty() {
-                let pick = hint_candidates[rng.random_range(0..hint_candidates.len())];
+            if hint_len > 0 {
+                let pick = hint_candidates[rng.random_range(0..hint_len)];
                 self.add_jiban(pick, 5);
-                let attr_prob = umaai_core::Data::get()
-                    .and_then(|d| d.event_prob("hint_attr"))
-                    .unwrap_or(0.25)
-                    .clamp(0.0, 1.0);
+                let ev_cache = cached_event_data();
+                let attr_prob = ev_cache.map_or(0.25, |c| c.hint_attr);
+                let default_max_hint = ev_cache.map_or(60, |c| c.max_hint_per_card);
                 // 黄 Buff 生效时从同一名参加卡独立抽 2 次，可出现「技能 Hint + 属性 Hint」混合结果
                 let draws = if self.uaf.buff_num[2] > 0 { 2 } else { 1 };
                 for _ in 0..draws {
@@ -509,13 +588,7 @@ impl UafGame {
                                 .skill_pool()
                                 .card_hint_skill_count(c.card_id)
                                 .filter(|&n| n > 0)
-                                .map_or_else(
-                                    || {
-                                        umaai_core::Data::get()
-                                            .map_or(60, |d| d.consts.max_hint_per_card)
-                                    },
-                                    |n| 5 * n,
-                                );
+                                .map_or(default_max_hint, |n| 5 * n);
                             (
                                 (1 + c.card_value().hint_level).min(5),
                                 eff.hint_count_bonus.max(0),
@@ -525,10 +598,7 @@ impl UafGame {
                         });
                     if rng.random_bool(attr_prob) || room == 0 {
                         // 真实属性 Hint：查 constants.json 的 hint_event_value[card_type]（纯属性，不混入虚拟 PT）
-                        let hv = umaai_core::Data::get()
-                            .ok()
-                            .and_then(|d| d.consts.hint_event_value.get(card_type).copied())
-                            .unwrap_or([0; 6]);
+                        let hv = ev_cache.map_or([0; 6], |c| c.hint_event_value[card_type]);
                         for (i, &v) in hv.iter().enumerate().take(5) {
                             if v != 0 {
                                 self.add_uaf_status(i, v);

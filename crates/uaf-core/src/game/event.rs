@@ -1,12 +1,229 @@
-//! UAF 凉花事件、固定赛程/继承/抽奖/终局事件与回合末随机事件
+//! UAF 凉花事件、固定赛程/继承/抽奖/终局事件、缓存事件表与回合末随机事件
+
+use std::sync::OnceLock;
 
 use anyhow::{Result, ensure};
 use rand::Rng;
-use umasim::game::PersonType;
+use rand::rngs::StdRng;
+use rand::seq::IndexedRandom;
+use umaai_core::gamedata::{EventData, TriggerType};
+use umasim::game::{Game, PersonType, Trainer, sample_bucket};
 
-use super::{RyokaKind, UafGame};
+use super::{RyokaKind, UafGame, UafState};
+
+/// 全局只读事件与常量缓存（首次初始化，消除热路径 `Data::get()`、线性扫表与 `EventData` 克隆）
+pub(crate) struct CachedEventData {
+    pub(crate) event_dist: [f64; 4],
+    pub(crate) hint_attr: f64,
+    pub(crate) base_hint_rate: f64,
+    pub(crate) max_hint_per_card: i32,
+    pub(crate) hint_event_value: [[i32; 6]; 5],
+    pub(crate) no_event_mask: u128,
+    pub(crate) story_by_turn: Vec<Vec<&'static EventData>>,
+    pub(crate) has_random_story: bool,
+    pub(crate) card_events: &'static [EventData],
+    pub(crate) uma_events: &'static [EventData],
+    pub(crate) drop_motivation: Option<&'static EventData>,
+}
+
+/// 获取全局只读事件缓存（未初始化 `Data` 时返回 `None`）
+#[inline]
+pub(crate) fn cached_event_data() -> Option<&'static CachedEventData> {
+    static CACHE: OnceLock<CachedEventData> = OnceLock::new();
+    if let Some(c) = CACHE.get() {
+        return Some(c);
+    }
+    let data = umaai_core::Data::get().ok()?;
+    let mut no_event_mask = 0u128;
+    for &t in &data.consts.no_event_turns {
+        if (0..128).contains(&t) {
+            no_event_mask |= 1u128 << (t as u32);
+        }
+    }
+    let mut story_by_turn: Vec<Vec<&'static EventData>> = vec![Vec::new(); 80];
+    let mut has_random_story = false;
+    for ev in &data.events.story_events {
+        match &ev.trigger {
+            TriggerType::Random { .. } => has_random_story = true,
+            TriggerType::Code => {}
+            TriggerType::Fixed { turns } => {
+                for &t in turns {
+                    if (0..80).contains(&t) {
+                        story_by_turn[t as usize].push(ev);
+                    }
+                }
+            }
+        }
+    }
+    let mut hint_event_value = [[0i32; 6]; 5];
+    for (dst, src) in hint_event_value
+        .iter_mut()
+        .zip(data.consts.hint_event_value.iter())
+    {
+        *dst = *src;
+    }
+    let built = CachedEventData {
+        event_dist: data.consts.get_event_distribution(),
+        hint_attr: data.event_prob("hint_attr").unwrap_or(0.25).clamp(0.0, 1.0),
+        base_hint_rate: (data.consts.base_hint_rate / 100.0).clamp(0.0, 1.0),
+        max_hint_per_card: data.consts.max_hint_per_card,
+        hint_event_value,
+        no_event_mask,
+        story_by_turn,
+        has_random_story,
+        card_events: &data.events.card_events,
+        uma_events: &data.events.uma_events,
+        drop_motivation: data.system_event("drop_motivation").ok(),
+    };
+    let _ = CACHE.set(built);
+    CACHE.get()
+}
 
 impl UafGame {
+    /// 零克隆结算单条事件（`person_override` 用于借用静态支援卡事件时指定归属人头）
+    pub(crate) fn apply_event_ref(
+        &mut self,
+        event: &EventData,
+        person_override: Option<usize>,
+        choice: usize,
+        rng: &mut impl Rng,
+    ) -> Result<()> {
+        if let Some(result) = self.base.apply_base_event(event, choice, rng) {
+            self.base.uma.update_flags(&result);
+            if result.value.friendship != 0 {
+                let target =
+                    person_override.or_else(|| self.base.event_person_target(event, &self.persons));
+                if let Some(pid) = target {
+                    self.add_jiban(pid, result.value.friendship);
+                }
+            }
+            for stat in &mut self.base.uma.five_status {
+                if *stat > 1200 {
+                    *stat = (*stat / 2) * 2;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `Stage::Begin` 零克隆事件管线（行为、随机消费与 `generate_events` + `apply_event` 逐位一致）
+    pub(crate) fn run_begin_events<T: Trainer<Self>>(
+        &mut self,
+        trainer: &T,
+        decision: &mut StdRng,
+        rng: &mut impl Rng,
+    ) -> Result<()> {
+        let Some(cache) = cached_event_data() else {
+            return Ok(());
+        };
+        let turn = self.base.turn;
+        // ① 固定回合事件（O(1) 查表，零克隆）
+        if !cache.has_random_story && (0..80).contains(&turn) {
+            let fixed = &cache.story_by_turn[turn as usize];
+            if !fixed.is_empty() {
+                for &ev in fixed {
+                    if !ev.choices.is_empty() {
+                        let choice = trainer.select_choice(self, &ev.choices, decision)?;
+                        self.apply_event_ref(ev, None, choice, rng)?;
+                    }
+                }
+                return Ok(());
+            }
+        } else {
+            let events = self.generate_events(rng);
+            for event in events {
+                if !event.choices.is_empty() {
+                    let choice = trainer.select_choice(self, &event.choices, decision)?;
+                    self.apply_event_ref(&event, None, choice, rng)?;
+                }
+            }
+            return Ok(());
+        }
+
+        // ② 合宿与引擎禁事件回合抑制随机事件（O(1) 位掩码）
+        let is_no_event =
+            (0..128).contains(&turn) && ((cache.no_event_mask >> (turn as u32)) & 1) != 0;
+        if turn >= 72 || UafState::is_xiahesu(turn) || is_no_event {
+            return Ok(());
+        }
+
+        // ③ 随机事件分布（栈上采样，直接借用 `&'static EventData` 零克隆）
+        let Ok(bucket) = sample_bucket(&cache.event_dist, rng) else {
+            return Ok(());
+        };
+        match bucket {
+            0 => {
+                let mut buf = [0usize; 8];
+                let mut len = 0usize;
+                for (idx, p) in self.persons.iter().enumerate() {
+                    if p.person_type == PersonType::Card && len < buf.len() {
+                        buf[len] = idx;
+                        len += 1;
+                    }
+                }
+                let Some(&pid) = buf[..len].choose(rng) else {
+                    return Ok(());
+                };
+                let t0 = *self.base.events.get(&8001).unwrap_or(&0);
+                let t1 = *self.base.events.get(&8002).unwrap_or(&0);
+                let t2 = *self.base.events.get(&8003).unwrap_or(&0);
+                let mut avail = [0usize; 3];
+                let mut alen = 0usize;
+                if t0 < 5 {
+                    avail[alen] = 0;
+                    alen += 1;
+                }
+                if t1 < t0 {
+                    avail[alen] = 1;
+                    alen += 1;
+                }
+                if t2 < t1 {
+                    avail[alen] = 2;
+                    alen += 1;
+                }
+                if let Some(&idx) = avail[..alen].choose(rng)
+                    && let Some(ev) = cache.card_events.get(idx)
+                    && !ev.choices.is_empty()
+                {
+                    let choice = trainer.select_choice(self, &ev.choices, decision)?;
+                    self.apply_event_ref(ev, Some(pid), choice, rng)?;
+                }
+            }
+            1 => {
+                let mut avail = [0usize; 32];
+                let mut alen = 0usize;
+                for (i, e) in cache.uma_events.iter().enumerate() {
+                    let ok = if let TriggerType::Random { max_time } = &e.trigger {
+                        *max_time == 0 || *self.base.events.get(&e.id).unwrap_or(&0) < *max_time
+                    } else {
+                        true
+                    };
+                    if ok && alen < avail.len() {
+                        avail[alen] = i;
+                        alen += 1;
+                    }
+                }
+                if let Some(&idx) = avail[..alen].choose(rng)
+                    && let Some(ev) = cache.uma_events.get(idx)
+                    && !ev.choices.is_empty()
+                {
+                    let choice = trainer.select_choice(self, &ev.choices, decision)?;
+                    self.apply_event_ref(ev, None, choice, rng)?;
+                }
+            }
+            2 => {
+                if turn >= 12
+                    && let Some(ev) = cache.drop_motivation
+                    && !ev.choices.is_empty()
+                {
+                    let choice = trainer.select_choice(self, &ev.choices, decision)?;
+                    self.apply_event_ref(ev, None, choice, rng)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     /// 点击凉花支援卡后的事件结算（对齐 `Game.cpp:772-799`）
     pub(crate) fn handle_ryoka_click(&mut self, rng: &mut impl Rng) {
         let Some(pid) = self.uaf.ryoka.person_index else {

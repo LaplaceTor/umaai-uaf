@@ -13,9 +13,12 @@ use serde::Deserialize;
 use umasim::game::{Game, PersonType};
 
 use crate::config::SkillEvalConfig;
+use crate::game::train::{SingleTrainPreview, TurnTrainingBase};
 use crate::game::{Action, Color, RyokaKind, TrainingPreview, UafGame, UafState, Xiangtan};
 use crate::skill_eval;
-use crate::value::{marginal_status_weight, next_competition_info, turns_until_xiangtan_reset};
+use crate::value::{
+    TurnEvalContext, marginal_status_weight, next_competition_info, turns_until_xiangtan_reset,
+};
 
 /// APEX 冲顶蒸馏权重文件名（与 `uaf_config.toml` 同目录；缺失时安全回退 0 残差）
 pub const DISTILLED_APEX_FILE: &str = "distilled_apex.toml";
@@ -425,6 +428,135 @@ pub fn extract_cand_features(
     }
     f[15] = ryoka_priority;
     f[16] = hint_flag;
+    f
+}
+
+/// 复用 [`TurnTrainingBase`] / [`SingleTrainPreview`] / [`TurnEvalContext`] 的零重复候选特征提取
+///
+/// 返回的 `f[17]`（相对手写基线分差）置 0，待外层单趟扫描获得 `best_hand_score` 后回填；其余 20 维与
+/// [`extract_cand_features`] 逐位一致。
+#[inline]
+#[must_use]
+pub(crate) fn extract_cand_features_fast(
+    game: &UafGame,
+    action: Action,
+    colors: [Color; 5],
+    train_base: Option<&TurnTrainingBase>,
+    single: Option<&SingleTrainPreview>,
+    ctx: &TurnEvalContext,
+) -> [f32; DISTILLED_CAND_DIM] {
+    let mut f = [0.0_f32; DISTILLED_CAND_DIM];
+    let uma = game.uma();
+    let turn = ctx.turn;
+    let max_vital = uma.max_vital.max(1);
+
+    let Action::Train { train, xiangtan } = action else {
+        let (raw_vital_delta, exp_mot) = match action {
+            Action::Rest => {
+                if UafState::is_xiahesu(turn) {
+                    (40, 1.0_f32)
+                } else {
+                    (51, 0.0_f32)
+                }
+            }
+            Action::Outgoing => {
+                if game.uaf.can_ryoka_outgoing() {
+                    f[15] = 1.0;
+                    let base_v = match game.uaf.ryoka.outgoing_used {
+                        0 => 35,
+                        1 => 30,
+                        2 => {
+                            let vh = uma.max_vital - uma.vital;
+                            let sh = uma.five_status_limit[0] - uma.five_status[0];
+                            if vh < 25 && sh >= 35 { 0 } else { 50 }
+                        }
+                        3 => 30,
+                        _ => 39,
+                    };
+                    (
+                        (f64::from(base_v) * game.uaf.ryoka.vital_bonus).floor() as i32,
+                        1.0_f32,
+                    )
+                } else {
+                    (5, 1.5_f32)
+                }
+            }
+            Action::Race => (-15, 0.1_f32),
+            Action::Clinic => {
+                f[14] = -1.0;
+                (20, 0.0_f32)
+            }
+            Action::Train { .. } => (0, 0.0_f32),
+        };
+        let post_vital = (uma.vital + raw_vital_delta).clamp(0, max_vital);
+        let eff_vital_delta = post_vital - uma.vital;
+        let vital_waste = (uma.vital + raw_vital_delta - max_vital).max(0);
+        let mot_headroom = (5 - uma.motivation).max(0) as f32;
+        f[6] = (eff_vital_delta as f32) / 50.0;
+        f[18] = (vital_waste as f32) / 50.0;
+        f[19] = exp_mot.min(mot_headroom) / 2.0;
+        f[20] = (post_vital as f32) / (max_vital as f32);
+        return f;
+    };
+
+    let (Some(base), Some(single)) = (train_base, single) else {
+        return f;
+    };
+    let t = usize::from(train);
+    let val = single.train_value;
+    let mut cap_waste = 0i32;
+    let mut weighted_stat = 0.0_f64;
+    for i in 0..5 {
+        let cur = uma.five_status[i];
+        let limit = uma.five_status_limit[i];
+        let gain = val[i].max(0);
+        let eff_gain = (cur + gain).min(limit) - cur;
+        cap_waste += (gain - eff_gain).max(0);
+        if eff_gain > 0 {
+            weighted_stat += f64::from(eff_gain) * ctx.raw_stat_weights[i];
+        }
+        f[i] = (eff_gain as f32) / 100.0;
+    }
+    f[5] = (val[5] as f32) / 100.0;
+    f[6] = (single.vital_change as f32) / 50.0;
+    f[7] = (base.fail_rate[t] as f32) / 100.0;
+    f[8] = f32::from(base.shining_num[t]) / 4.0;
+    f[18] = (cap_waste as f32) / 100.0;
+    f[19] = (weighted_stat / 500.0) as f32;
+    f[20] = ((uma.vital + single.vital_change).clamp(0, max_vital) as f32) / (max_vital as f32);
+
+    let sel_color = colors[t];
+    let c = sel_color.as_index();
+    let mut same_count = 0u32;
+    let mut lv_gain_sum = 0u16;
+    let mut gap_closed_count = 0u32;
+    for (i, &col) in colors.iter().enumerate() {
+        if col != sel_color {
+            continue;
+        }
+        same_count += 1;
+        let cur = game.uaf.training_level[c][i];
+        let g = base.level_gain[i].max(0) as u8;
+        let next = cur.saturating_add(g).min(100);
+        lv_gain_sum += u16::from(next.saturating_sub(cur));
+        if let Some((_, _, req)) = ctx.comp
+            && cur < req
+            && next > cur
+        {
+            gap_closed_count += 1;
+        }
+    }
+    f[9] = (same_count as f32) / 5.0;
+    f[10] = f32::from(lv_gain_sum) / 40.0;
+    f[11] = (gap_closed_count as f32) / 5.0;
+
+    let old_total = ctx.color_level_totals[c];
+    let tiers_crossed = (old_total + lv_gain_sum) / 50 - old_total / 50;
+    f[12] = f32::from(tiers_crossed);
+    f[13] = f32::from(xiangtan.cost()) / 2.0;
+    f[14] = f[13] * ((ctx.until_reset.clamp(0, 12) as f32) / 12.0);
+    f[15] = ctx.ryoka_priority[t];
+    f[16] = ctx.hint_flag[t];
     f
 }
 

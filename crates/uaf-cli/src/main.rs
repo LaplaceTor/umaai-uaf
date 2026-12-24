@@ -29,7 +29,6 @@ use umaai_cli::logging::init_logger;
 use umaai_cli::render::term;
 use umaai_core::Data;
 use umasim::game::Game;
-use umasim::search::SearchConfig;
 use umasim::trainer::RandomTrainer;
 
 /// 统一数据根（代码级配置）：引擎静态数据 + UAF 资产 + 双配置默认层
@@ -155,6 +154,8 @@ fn run_online(args: Vec<String>) -> Result<()> {
 
 fn run_search(args: Vec<String>) -> Result<()> {
     let mut seed: u64 = 0;
+    let mut search_n: usize = 64;
+    let mut target_turn: i32 = 0;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -162,31 +163,57 @@ fn run_search(args: Vec<String>) -> Result<()> {
                 let value = iter.next().ok_or_else(|| anyhow!("--seed 需要整数"))?;
                 seed = value.parse().context("--seed 必须是 u64")?;
             }
-            other => return Err(anyhow!("未知参数 {other}（search 只支持 --seed <n>）")),
+            "--search-n" => {
+                let value = iter.next().ok_or_else(|| anyhow!("--search-n 需要整数"))?;
+                search_n = value.parse().context("--search-n 必须是 usize")?;
+            }
+            "--turn" => {
+                let value = iter.next().ok_or_else(|| anyhow!("--turn 需要整数"))?;
+                target_turn = value.parse().context("--turn 必须是 i32")?;
+            }
+            other => {
+                return Err(anyhow!(
+                    "未知参数 {other}（search 支持 --seed <n> / --search-n <n> / --turn <t>）"
+                ));
+            }
         }
     }
     Data::init(DATA_ROOT)?;
     let cfg = Config::load_with_overlay_file(DATA_ROOT, ".").context("载入配置失败")?;
     let data = Arc::new(UafData::load(DATA_ROOT).context("载入剧本数据失败")?);
-    let uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".").context("载入剧本配置失败")?;
-    let trainer = UafTrainer::load_from_data_dir(uaf_cfg, DATA_ROOT).context("载入训练员失败")?;
+    let mut uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".").context("载入剧本配置失败")?;
+    uaf_cfg.search.search_n = search_n;
+    let trainer = UafTrainer::load_from_data_dir(uaf_cfg.clone(), DATA_ROOT).context("载入训练员失败")?;
     let mut game = build_game(&cfg, data)?;
     game.set_rule_master(seed);
     let mut begin_rng = StdRng::seed_from_u64(seed);
-    game.run_stage(&trainer, &mut begin_rng)?;
-    game.next();
-    let search_cfg = SearchConfig {
-        search_n: 64,
-        ..SearchConfig::default()
-    };
-    let example = uaf_core::search::search_example_with_trainer(&game, search_cfg, &trainer, seed)?;
+    loop {
+        if game.turn() >= target_turn
+            && game.stage == uaf_core::game::Stage::Train
+            && !game.list_actions()?.is_empty()
+        {
+            break;
+        }
+        game.run_stage(&trainer, &mut begin_rng)?;
+        if !game.next() {
+            return Err(anyhow!("在到达目标回合 {target_turn} 前已结束对局"));
+        }
+    }
+    let started = std::time::Instant::now();
+    let out = uaf_core::search::search_root_with_trainer(&game, &uaf_cfg, &trainer, seed)?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "best={} idx={} distilled={} n={:?} means={:?}",
-        example.best_action,
-        example.best_idx,
+        "turn={} actions={} coarse={}({}) rollouts={} elapsed_ms={:.1} best={} idx={} distilled={} ess={:.1}%",
+        game.turn(),
+        out.actions.len(),
+        out.coarse_filtered,
+        out.coarse_survivors,
+        out.total_rollouts,
+        elapsed_ms,
+        out.best_action,
+        out.best_idx,
         trainer.has_distilled(),
-        example.candidate_n,
-        example.candidate_means
+        out.best_ess_ratio * 100.0,
     );
     Ok(())
 }

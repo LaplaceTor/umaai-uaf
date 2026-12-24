@@ -17,6 +17,10 @@ fn main() -> Result<()> {
     let mut seed: u64 = 20261223;
     let mut temp: Option<f64> = None;
     let mut ref_score: Option<f64> = None;
+    let mut coarse_threshold: Option<usize> = None;
+    let mut coarse_prefilter: Option<usize> = None;
+    let mut coarse_n: Option<usize> = None;
+    let mut coarse_keep: Option<usize> = None;
     let mut no_distilled = false;
     let mut policy_path: Option<std::path::PathBuf> = None;
     let mut decks_spec: Option<String> = None;
@@ -61,6 +65,38 @@ fn main() -> Result<()> {
                         .context("--ref-score 必须为 f64")?,
                 );
             }
+            "--coarse-threshold" => {
+                coarse_threshold = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--coarse-threshold 需要整数"))?
+                        .parse()
+                        .context("--coarse-threshold 必须为 usize")?,
+                );
+            }
+            "--coarse-prefilter" => {
+                coarse_prefilter = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--coarse-prefilter 需要整数"))?
+                        .parse()
+                        .context("--coarse-prefilter 必须为 usize")?,
+                );
+            }
+            "--coarse-n" => {
+                coarse_n = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--coarse-n 需要整数"))?
+                        .parse()
+                        .context("--coarse-n 必须为 usize")?,
+                );
+            }
+            "--coarse-keep" => {
+                coarse_keep = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--coarse-keep 需要整数"))?
+                        .parse()
+                        .context("--coarse-keep 必须为 usize")?,
+                );
+            }
             "--no-distilled" => {
                 no_distilled = true;
             }
@@ -89,6 +125,18 @@ fn main() -> Result<()> {
     }
     if let Some(r) = ref_score {
         uaf_cfg.search.apex.ref_score = r;
+    }
+    if let Some(v) = coarse_threshold {
+        uaf_cfg.search.coarse_threshold = v;
+    }
+    if let Some(v) = coarse_prefilter {
+        uaf_cfg.search.coarse_prefilter = v;
+    }
+    if let Some(v) = coarse_n {
+        uaf_cfg.search.coarse_n = v;
+    }
+    if let Some(v) = coarse_keep {
+        uaf_cfg.search.coarse_keep = v;
     }
 
     let distilled = if let Some(ref path) = policy_path {

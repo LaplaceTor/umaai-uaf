@@ -11,12 +11,11 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, ensure};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
-use uaf_core::game::{Action, Color, TrainingPreview, UafGame};
+use uaf_core::game::{Action, UafGame};
 use uaf_core::heads::distilled_head::{
-    DISTILLED_CAND_DIM, DISTILLED_STATE_DIM, DistilledPolicy, action_group, extract_cand_features,
-    extract_state_features,
+    DISTILLED_CAND_DIM, DISTILLED_STATE_DIM, DistilledPolicy, action_group,
 };
-use uaf_core::{UafConfig, UafData, UafTrainer, build_game, skill_eval, value};
+use uaf_core::{UafConfig, UafData, UafTrainer, build_game, skill_eval};
 use umaai::Config;
 use umaai_core::Data;
 use umaai_core::gamedata::EventChoice;
@@ -49,7 +48,6 @@ struct SampleGame {
 }
 
 struct StochasticRolloutTrainer {
-    cfg: UafConfig,
     hand: UafTrainer,
     policy: Option<Arc<DistilledPolicy>>,
     temp: f64,
@@ -58,11 +56,10 @@ struct StochasticRolloutTrainer {
 
 impl StochasticRolloutTrainer {
     fn new(cfg: UafConfig, policy: Option<Arc<DistilledPolicy>>, temp: f64) -> Self {
-        let mut plain_cfg = cfg.clone();
+        let mut plain_cfg = cfg;
         plain_cfg.trainer.use_distilled = false;
         let hand = UafTrainer::new(plain_cfg);
         Self {
-            cfg,
             hand,
             policy,
             temp,
@@ -94,19 +91,12 @@ impl Trainer<UafGame> for StochasticRolloutTrainer {
         if actions.len() < 2 {
             return self.hand.select_action(game, actions, rng);
         }
-        let base_scores = value::score_actions_with_config(game, actions, &self.cfg);
-        let best_base = base_scores
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        let state = extract_state_features(game);
+        let (state, base_scores, cand_feats) = self.hand.extract_turn_features(game, actions);
         let h_state = self
             .policy
             .as_deref()
             .map(|p| p.precompute_state(&state));
 
-        let mut cached_colors: [Option<[Color; 5]>; 10] = [None; 10];
-        let mut cached_previews: [Option<TrainingPreview>; 10] = Default::default();
         let mut action_indices = Vec::with_capacity(actions.len());
         let mut logits = Vec::with_capacity(actions.len());
         let mut cands = Vec::with_capacity(actions.len());
@@ -116,18 +106,7 @@ impl Trainer<UafGame> for StochasticRolloutTrainer {
             if !hb.is_finite() {
                 continue;
             }
-            let (colors, preview_opt) = match action {
-                Action::Train { xiangtan, .. } => {
-                    let xt_idx = xiangtan as usize;
-                    let c = *cached_colors[xt_idx]
-                        .get_or_insert_with(|| xiangtan.apply_to_colors(game.uaf.training_color));
-                    let p = cached_previews[xt_idx]
-                        .get_or_insert_with(|| game.preview_training_with_colors(c));
-                    (c, Some(&*p))
-                }
-                _ => (game.uaf.training_color, None),
-            };
-            let cand = extract_cand_features(game, action, colors, preview_opt, hb, best_base);
+            let cand = cand_feats[idx];
             let group_usize = action_group(action);
             let residual = match (self.policy.as_deref(), h_state.as_ref()) {
                 (Some(policy), Some(hs)) => policy.score_candidate(hs, &cand, group_usize),

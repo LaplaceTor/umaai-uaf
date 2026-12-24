@@ -245,6 +245,31 @@ impl UafGame {
         self.strategy = StrategyRng::for_turn(self.base.master(), self.base.turn as u64);
     }
 
+    /// 将当前局面的全部合法动作写入固定栈缓冲，返回写入条数（零堆分配）
+    #[must_use]
+    pub(crate) fn list_actions_into(&self, buf: &mut [Action; MAX_ACTION_TYPE]) -> usize {
+        if self.base.uma.is_race_turn(self.base.turn) {
+            return 0;
+        }
+        let mut len = 0usize;
+        for xiangtan in Xiangtan::ALL {
+            for train in 0..5u8 {
+                let act = Action::Train { train, xiangtan };
+                if self.is_action_legal(act) {
+                    buf[len] = act;
+                    len += 1;
+                }
+            }
+        }
+        for act in [Action::Rest, Action::Outgoing, Action::Race, Action::Clinic] {
+            if self.is_action_legal(act) {
+                buf[len] = act;
+                len += 1;
+            }
+        }
+        len
+    }
+
     /// 单阶段推进
     pub(crate) fn stage_body<T: Trainer<Self>>(
         &mut self,
@@ -256,19 +281,14 @@ impl UafGame {
         match self.stage {
             Stage::Begin => {
                 self.distribute_turn(&mut streams.turn_fixed)?;
-                let events = self.generate_events(&mut streams.event);
-                for event in events {
-                    if !event.choices.is_empty() {
-                        let choice = trainer.select_choice(self, &event.choices, decision)?;
-                        self.apply_event(&event, choice, &mut streams.event)?;
-                    }
-                }
+                self.run_begin_events(trainer, decision, &mut streams.event)?;
             }
             Stage::Train => {
                 // 生涯 / URA 比赛回合跳过训练决策，由 Stage::End 固定事件结算
                 if !self.base.uma.is_race_turn(self.base.turn) {
-                    let actions = self.list_actions()?;
-                    let selection = trainer.select_action(self, &actions, decision)?;
+                    let mut actions = [Action::Rest; MAX_ACTION_TYPE];
+                    let len = self.list_actions_into(&mut actions);
+                    let selection = trainer.select_action(self, &actions[..len], decision)?;
                     self.apply_action(&actions[selection], strategy)?;
                 }
             }
