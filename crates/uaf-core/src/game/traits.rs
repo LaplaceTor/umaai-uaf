@@ -49,8 +49,10 @@ impl Game for UafGame {
         } else if self.turn < self.max_turn() {
             self.turn += 1;
             self.stage = Stage::Begin;
+            self.uaf.locked_training = None;
             self.base.reset_rule_streams();
             self.reset_strategy_stream();
+            return self.base.check_free_race();
         } else {
             return false;
         }
@@ -71,6 +73,9 @@ impl Game for UafGame {
     }
 
     fn list_actions(&self) -> Result<Vec<Self::Action>> {
+        if self.base.uma.is_race_turn(self.base.turn) {
+            return Ok(Vec::new());
+        }
         let mut actions = Vec::with_capacity(44);
         for xiangtan in Xiangtan::ALL {
             for train in 0..5u8 {

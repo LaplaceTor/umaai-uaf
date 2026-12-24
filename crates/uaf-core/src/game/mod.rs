@@ -119,13 +119,31 @@ impl UafGame {
     /// 判断动作在当前局面下是否合法
     #[must_use]
     pub fn is_action_legal(&self, action: Action) -> bool {
+        if self.base.uma.is_race_turn(self.base.turn) {
+            return false;
+        }
         match action {
             Action::Train { train, xiangtan } => {
-                xiangtan.is_legal_for_train(self.uaf.training_color, self.uaf.xiangtan_remain, usize::from(train))
+                if let Some(locked) = self.uaf.locked_training
+                    && train != locked
+                {
+                    return false;
+                }
+                xiangtan.is_legal_for_train(
+                    self.uaf.training_color,
+                    self.uaf.xiangtan_remain,
+                    usize::from(train),
+                )
             }
             Action::Rest => true,
             Action::Outgoing => !UafState::is_xiahesu(self.base.turn),
-            Action::Race => self.base.turn > 12 && self.base.turn < 72,
+            Action::Race => {
+                if self.base.race_grades.is_empty() {
+                    self.base.turn > 12 && self.base.turn < 72
+                } else {
+                    self.base.can_self_race()
+                }
+            }
             Action::Clinic => self.is_ill() && !UafState::is_xiahesu(self.base.turn),
         }
     }
@@ -190,14 +208,29 @@ impl UafGame {
         Ok(())
     }
 
-    /// 自选比赛结算（含赛后加成、体力消耗与干劲概率提升）
+    /// 自选比赛结算（按赛程等级表区分 G1/G2-3/OP 奖励、体力消耗与干劲概率提升）
     pub(crate) fn do_race(&mut self, rng: &mut impl Rng) -> Result<()> {
-        ensure!(
-            self.base.turn > 12 && self.base.turn < 72,
-            "当前回合 {} 不能自选比赛",
-            self.base.turn
-        );
-        self.run_race_reward(2, 35);
+        let can_race = if self.base.race_grades.is_empty() {
+            self.base.turn > 12 && self.base.turn < 72
+        } else {
+            self.base.can_self_race()
+        };
+        ensure!(can_race, "当前回合 {} 不能自选比赛", self.base.turn);
+        if let Some(grade) = self.base.race_grade() {
+            let (rand_stat, basic_pt) = match grade {
+                1 => (10, 45),
+                2 | 3 => (8, 35),
+                _ => (5, 30),
+            };
+            let mul = 1.0 + 0.01 * f64::from(self.base.uma.race_bonus);
+            let stat = (f64::from(rand_stat) * mul).floor() as i32;
+            let pt = (f64::from(basic_pt) * mul).floor() as i32;
+            let idx = rng.random_range(0..5);
+            self.add_uaf_status(idx, stat);
+            self.base.uma.skill_pt += pt;
+        } else {
+            self.run_race_reward(2, 35);
+        }
         self.add_vital(-15);
         if rng.random_range(0..10) == 0 {
             self.base.uma.add_motivation(1);

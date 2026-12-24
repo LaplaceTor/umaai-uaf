@@ -14,6 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use uaf_core::game::distribute::RYOKA_CHARA_ID;
 use uaf_core::heads::distilled_head::DistilledPolicy;
 use uaf_core::{UafConfig, UafData, UafTrainer, build_game};
 use umaai::Config;
@@ -66,7 +69,8 @@ fn load_distilled_if_enabled(uaf_cfg: &UafConfig) -> Result<Option<Arc<Distilled
 
 /// 为在线帧派生非零动态搜索种子（混合会话启动熵、帧序号与帧内容 FNV-1a 哈希，避免全回合写死 seed=0）
 fn derive_online_seed(session_salt: u64, frame_seq: u64, frame_contents: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ session_salt ^ frame_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut h: u64 =
+        0xcbf2_9ce4_8422_2325 ^ session_salt ^ frame_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for &b in frame_contents.as_bytes() {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -98,7 +102,7 @@ fn run_online(args: Vec<String>) -> Result<()> {
     let params = BaseParams {
         extra_count: cfg.inherit().extra_count,
         race_grades: &race_grades,
-        friend_chara_id: 0,
+        friend_chara_id: RYOKA_CHARA_ID,
         friend_first_event: 0,
     };
     let mut source = if plugin_dir(&root).is_dir() {
@@ -127,7 +131,8 @@ fn run_online(args: Vec<String>) -> Result<()> {
                 Ok(value) => value,
                 Err(err) => error_payload(uaf_ai::SCENARIO_KEY, &format!("{err:#}")),
             },
-            FrameKind::FinalScore => match session.handle_final_frame(&frame.contents, scenario_id) {
+            FrameKind::FinalScore => match session.handle_final_frame(&frame.contents, scenario_id)
+            {
                 Ok(value) => value,
                 Err(err) => error_payload(uaf_ai::SCENARIO_KEY, &format!("{err:#}")),
             },
@@ -136,7 +141,14 @@ fn run_online(args: Vec<String>) -> Result<()> {
     }
     println!(
         "{}",
-        final_payload(0, uaf_ai::SCENARIO_KEY, false, None, None, Some("loop_finished"))
+        final_payload(
+            0,
+            uaf_ai::SCENARIO_KEY,
+            false,
+            None,
+            None,
+            Some("loop_finished")
+        )
     );
     Ok(())
 }
@@ -159,6 +171,9 @@ fn run_search(args: Vec<String>) -> Result<()> {
     let uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".").context("载入剧本配置失败")?;
     let trainer = UafTrainer::load_from_data_dir(uaf_cfg, DATA_ROOT).context("载入训练员失败")?;
     let mut game = build_game(&cfg, data)?;
+    game.set_rule_master(seed);
+    let mut begin_rng = StdRng::seed_from_u64(seed);
+    game.run_stage(&trainer, &mut begin_rng)?;
     game.next();
     let search_cfg = SearchConfig {
         search_n: 64,
@@ -194,7 +209,8 @@ fn run_game(trainer_name: &str) -> Result<()> {
     let mut runner = Runner::new(&cfg, &mut fe)?;
     match trainer_name {
         "uaf" => {
-            let trainer = UafTrainer::load_from_data_dir(uaf_cfg, DATA_ROOT).context("载入训练员失败")?;
+            let trainer =
+                UafTrainer::load_from_data_dir(uaf_cfg, DATA_ROOT).context("载入训练员失败")?;
             runner.run_game(game, &trainer, None)?;
         }
         "random" => {

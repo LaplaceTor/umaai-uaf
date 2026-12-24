@@ -19,7 +19,6 @@ impl UafGame {
         };
         if self.uaf.ryoka.stage == 0 {
             self.uaf.ryoka.stage = 1;
-            self.base.uma.max_vital = (self.base.uma.max_vital + 4).min(120);
             self.add_status_friend(0, 5);
             self.add_status_friend(4, 5);
             self.add_jiban(pid, 10);
@@ -78,7 +77,8 @@ impl UafGame {
             2 => {
                 // 第 3 段双选项均给干劲 +1：上选项「回 50 体力」vs 下选项「+45 基础速度（满破 +54 速）」
                 let vital_headroom = self.base.uma.max_vital - self.base.uma.vital;
-                let spd_headroom = self.base.uma.five_status_limit[0] - self.base.uma.five_status[0];
+                let spd_headroom =
+                    self.base.uma.five_status_limit[0] - self.base.uma.five_status[0];
                 if vital_headroom < 25 && spd_headroom >= 35 {
                     self.add_status_friend(0, 45);
                 } else {
@@ -94,19 +94,17 @@ impl UafGame {
                 self.add_jiban(pid, 5);
             }
             4 => {
-                // 第 5 段：75% 大成功 / 25% 成功
+                // 第 5 段：75% 大成功 / 25% 成功，均给干劲 +1 与「機先の勝負」Lv1 Hint
                 if rng.random_range(0..4) != 0 {
                     self.add_vital_friend(40);
-                    self.base.uma.add_motivation(1);
                     self.add_status_friend(0, 30);
-                    self.add_jiban(pid, 5);
-                    self.base.uma.skill_pt += 72;
                 } else {
                     self.add_vital_friend(35);
                     self.add_status_friend(0, 15);
-                    self.add_jiban(pid, 5);
-                    self.base.uma.skill_pt += 40;
                 }
+                self.base.uma.add_motivation(1);
+                self.add_jiban(pid, 5);
+                self.base.uma.total_hints += 1;
             }
             other => anyhow::bail!("未知凉花出行段数: {other}"),
         }
@@ -135,7 +133,8 @@ impl UafGame {
                 if let Some(pid) = self.uaf.ryoka.person_index {
                     self.add_jiban(pid, 7);
                 }
-                self.base.uma.skill_pt += 40;
+                // C 新年固定给「末脚」Lv3 Hint
+                self.base.uma.total_hints += 3;
             }
             77 => {
                 if self.uaf.ryoka.outgoing_used >= 5 {
@@ -173,9 +172,9 @@ impl UafGame {
         }
         self.base.uma.skill_pt += ((0.5 + 0.5 * factor) * f64::from(extra[5])).floor() as i32;
 
-        for i in 0..5 {
-            self.base.uma.five_status_limit[i] += blue[i] * 2;
-            self.base.uma.five_status_limit[i] += rng.random_range(0..8);
+        let limit_gain = self.base.inherit.inherit_limit(rng);
+        for (limit, gain) in self.base.uma.five_status_limit.iter_mut().zip(limit_gain) {
+            *limit += gain;
         }
     }
 
@@ -186,6 +185,8 @@ impl UafGame {
         if self.base.uma.is_race_turn(self.base.turn) {
             if self.base.turn < 72 {
                 self.run_race_reward(3, 45);
+                self.add_vital(-15);
+                self.base.uma.set_race(self.base.turn);
                 if let Some(yayoi_idx) = self
                     .persons
                     .iter()
@@ -204,13 +205,7 @@ impl UafGame {
             }
             23 => {
                 self.run_competition(0)?;
-                let vital_space = self.base.uma.max_vital - self.base.uma.vital;
                 self.handle_ryoka_fixed_event();
-                if vital_space >= 20 {
-                    self.add_vital(20);
-                } else {
-                    self.add_all_uaf_status(5);
-                }
             }
             29 => {
                 self.run_inherit(rng);
@@ -220,11 +215,6 @@ impl UafGame {
             }
             47 => {
                 self.run_competition(2)?;
-                if self.base.uma.max_vital - self.base.uma.vital >= 30 {
-                    self.add_vital(30);
-                } else {
-                    self.add_all_uaf_status(8);
-                }
             }
             48 => {
                 // 福引抽奖
@@ -275,12 +265,15 @@ impl UafGame {
             }
             73 => {
                 self.run_race_reward(10, 40);
+                self.add_vital(-15);
             }
             75 => {
                 self.run_race_reward(10, 60);
+                self.add_vital(-15);
             }
             77 => {
                 self.run_race_reward(10, 80);
+                self.add_vital(-15);
 
                 // 记者羁绊终局奖励
                 let reporter_fb = self
@@ -304,11 +297,7 @@ impl UafGame {
                 let mut all_win = true;
                 let mut all_totally_win = true;
                 for comp in &self.uaf.win_history {
-                    let wins: usize = comp
-                        .iter()
-                        .flat_map(|c| c.iter())
-                        .filter(|&&w| w)
-                        .count();
+                    let wins: usize = comp.iter().flat_map(|c| c.iter()).filter(|&&w| w).count();
                     if wins < 15 {
                         all_win = false;
                     }
@@ -318,7 +307,7 @@ impl UafGame {
                 }
                 if all_win {
                     self.add_all_uaf_status(55);
-                    // 原始 PT 140 + 爆熱のキラメキ！Lv3（避免与旧版 +40 PT 折算重复计价）
+                    // 原始 PT 140 + 爆熱のキラメキ！Lv3（移除旧版 total_level >= 1200 重复折算）
                     self.base.uma.skill_pt += 140;
                     self.base.uma.total_hints += 3;
                 } else if all_totally_win {
@@ -328,14 +317,9 @@ impl UafGame {
                     self.base.uma.total_hints += 1;
                 } else {
                     self.add_all_uaf_status(20);
+                    // 原始 PT 70 + バーニングソウル Lv1
                     self.base.uma.skill_pt += 70;
-                }
-
-                // 15 项总等级 1200 档
-                if self.uaf.total_level() >= 1200 {
-                    self.base.uma.skill_pt += 60;
-                } else {
-                    self.base.uma.skill_pt += 20;
+                    self.base.uma.total_hints += 1;
                 }
 
                 // 凉花终局固定事件与结尾基础奖励

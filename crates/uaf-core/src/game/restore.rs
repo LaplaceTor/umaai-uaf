@@ -7,9 +7,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use umaai::{BaseParams, BaseStatus, FrameNote, FrameOutcome};
-use umasim::game::{Game, PersonType};
+use umasim::game::{FriendOutState, Game, PersonType};
 
-use super::{Color, Stage, UafGame, UafState};
+use super::{Color, RyokaKind, Stage, UafGame, UafState};
 use crate::config::SkillEvalConfig;
 use crate::data::UafData;
 
@@ -74,9 +74,9 @@ impl UafGame {
         skill_eval: &SkillEvalConfig,
     ) -> Result<(Self, Vec<FrameNote>)> {
         let FrameOutcome { game: base, notes } = status.to_base_game(params)?;
-        let skill_pool_prior = data
-            .skill_pool()
-            .build_deck_prior(base.uma.uma_id, &status.card_id, skill_eval);
+        let skill_pool_prior =
+            data.skill_pool()
+                .build_deck_prior(base.uma.uma_id, &status.card_id, skill_eval);
         let uaf = UafState {
             is_link_uma: data.is_link_chara(base.uma.uma_id),
             skill_pool_prior,
@@ -91,7 +91,91 @@ impl UafGame {
             data,
         };
         game.init_persons()?;
+        game.sync_from_base_status(status);
         Ok((game, notes))
+    }
+
+    /// 将 `BaseStatus` 标准段中已被 `init_persons()` 重置或未消费的通用字段同步到 UAF 状态
+    fn sync_from_base_status(&mut self, status: &BaseStatus) {
+        for (idx, pf) in status.persons.iter().enumerate() {
+            if let Some(person) = self.persons.get_mut(idx) {
+                person.friendship = pf.friendship.clamp(0, 100);
+                person.is_hint = pf.is_hint;
+                if let Some(card) = self.base.deck.get_mut(idx) {
+                    card.friendship = person.friendship;
+                }
+            }
+        }
+        if let Some(yayoi) = self
+            .persons
+            .iter_mut()
+            .find(|p| p.person_type == PersonType::Yayoi)
+        {
+            yayoi.friendship = status.friendship_noncard_yayoi.clamp(0, 100);
+        }
+        if let Some(reporter) = self
+            .persons
+            .iter_mut()
+            .find(|p| p.person_type == PersonType::Reporter)
+        {
+            reporter.friendship = status.friendship_noncard_reporter.clamp(0, 100);
+        }
+        if self.uaf.ryoka.kind != RyokaKind::None {
+            let from_friend = match self.base.friend.out_state {
+                FriendOutState::UnClicked => 0u8,
+                FriendOutState::BeforeUnlock => 1u8,
+                FriendOutState::AfterUnlock | FriendOutState::Away => 2u8,
+            };
+            let from_status = status.friend_stage.clamp(0, 2) as u8;
+            self.uaf.ryoka.stage = from_friend.max(from_status);
+            self.uaf.ryoka.outgoing_used = status.friend_outgoing_used.clamp(0, 5) as u8;
+        }
+        if status.person_distribution.len() == 5 {
+            self.base.distribution = self.map_protocol_distribution(&status.person_distribution);
+        }
+        self.uaf.locked_training = (0..5)
+            .contains(&status.locked_training_id)
+            .then_some(status.locked_training_id as u8);
+        self.check_ryoka_guyou();
+    }
+
+    /// 将协议层的 `personDistribution`（支持 102/103/111 特殊编码与 -1 空位）映射为 `persons` 槽位下标
+    fn map_protocol_distribution(&self, dist: &[Vec<i32>]) -> Vec<Vec<i32>> {
+        let yayoi_idx = self
+            .persons
+            .iter()
+            .position(|p| p.person_type == PersonType::Yayoi)
+            .map(|i| i as i32);
+        let reporter_idx = self
+            .persons
+            .iter()
+            .position(|p| p.person_type == PersonType::Reporter)
+            .map(|i| i as i32);
+        let noncard_ryoka_idx = self
+            .persons
+            .iter()
+            .position(|p| p.person_type == PersonType::Npc)
+            .map(|i| i as i32);
+
+        let mut mapped = vec![Vec::new(); 5];
+        for (train, row) in dist.iter().enumerate().take(5) {
+            for &raw_id in row {
+                if raw_id < 0 {
+                    continue;
+                }
+                let pid = match raw_id {
+                    PROTO_YAYOI_ID => yayoi_idx,
+                    PROTO_REPORTER_ID => reporter_idx,
+                    PROTO_RYOKA_NONCARD_ID => noncard_ryoka_idx,
+                    id if (id as usize) < self.persons.len() => Some(id),
+                    _ => None,
+                };
+                if let Some(valid_pid) = pid {
+                    mapped[train].push(valid_pid);
+                }
+            }
+        }
+        mapped
     }
 
     /// 从完整在线帧 JSON 还原局面（使用默认 `SkillEvalConfig`）
@@ -101,7 +185,13 @@ impl UafGame {
         params: &BaseParams,
         data: Arc<UafData>,
     ) -> Result<(Self, Vec<FrameNote>)> {
-        Self::from_frame_json_with_skill_eval(frame_json, status, params, data, &SkillEvalConfig::default())
+        Self::from_frame_json_with_skill_eval(
+            frame_json,
+            status,
+            params,
+            data,
+            &SkillEvalConfig::default(),
+        )
     }
 
     /// 从完整在线帧 JSON 还原局面（透传自定义 `SkillEvalConfig`，用于动态技能池先验与 `skillHints` 快照）
@@ -116,10 +206,7 @@ impl UafGame {
         let root: Value = serde_json::from_str(frame_json).context("解析 UAF 帧 JSON 失败")?;
 
         // 兼容顶层直接放 UAF 字段，或挂在 `uaf` / `baseGame` 下的封包格式
-        let extra_val = root
-            .get("uaf")
-            .filter(|v| v.is_object())
-            .unwrap_or(&root);
+        let extra_val = root.get("uaf").filter(|v| v.is_object()).unwrap_or(&root);
         let extra: UafFrameExtra =
             serde_json::from_value(extra_val.clone()).context("解析 UAF 扩展段失败")?;
         game.apply_uaf_extra(&extra)?;
@@ -149,7 +236,11 @@ impl UafGame {
 
     fn apply_uaf_extra(&mut self, extra: &UafFrameExtra) -> Result<()> {
         if let Some(colors) = &extra.uaf_training_color {
-            ensure!(colors.len() == 5, "uaf_trainingColor 长度应为 5，实际 {}", colors.len());
+            ensure!(
+                colors.len() == 5,
+                "uaf_trainingColor 长度应为 5，实际 {}",
+                colors.len()
+            );
             for (slot, &raw) in self.uaf.training_color.iter_mut().zip(colors) {
                 let idx = match raw {
                     1..=3 => (raw - 1) as usize,
@@ -206,6 +297,12 @@ impl UafGame {
         }
         if let Some(activated) = extra.uaf_buff_activated {
             self.uaf.buff_activated = activated;
+        } else if extra.uaf_training_level.is_some() {
+            // 帧提供了竞技等级但省略 buff_activated 时，按当前三色总等级 / 50 推导已触发档位，避免回合末重发历史 Buff
+            for color in Color::ALL {
+                let ci = color.as_index();
+                self.uaf.buff_activated[ci] = (self.uaf.color_level_total(color) / 50) as u8;
+            }
         }
         if let Some(buff_num) = extra.uaf_buff_num {
             self.uaf.buff_num = buff_num;
@@ -233,41 +330,7 @@ impl UafGame {
                 "personDistribution 长度应为 5，实际 {}",
                 dist.len()
             );
-            let yayoi_idx = self
-                .persons
-                .iter()
-                .position(|p| p.person_type == PersonType::Yayoi)
-                .map(|i| i as i32);
-            let reporter_idx = self
-                .persons
-                .iter()
-                .position(|p| p.person_type == PersonType::Reporter)
-                .map(|i| i as i32);
-            let noncard_ryoka_idx = self
-                .persons
-                .iter()
-                .position(|p| p.person_type == PersonType::Npc)
-                .map(|i| i as i32);
-
-            let mut mapped = vec![Vec::new(); 5];
-            for (train, row) in dist.iter().enumerate() {
-                for &raw_id in row {
-                    if raw_id < 0 {
-                        continue;
-                    }
-                    let pid = match raw_id {
-                        PROTO_YAYOI_ID => yayoi_idx,
-                        PROTO_REPORTER_ID => reporter_idx,
-                        PROTO_RYOKA_NONCARD_ID => noncard_ryoka_idx,
-                        id if (id as usize) < self.persons.len() => Some(id),
-                        _ => None,
-                    };
-                    if let Some(valid_pid) = pid {
-                        mapped[train].push(valid_pid);
-                    }
-                }
-            }
-            self.base.distribution = mapped;
+            self.base.distribution = self.map_protocol_distribution(dist);
         }
 
         self.check_ryoka_guyou();

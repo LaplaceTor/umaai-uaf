@@ -296,7 +296,7 @@ mod tests {
             "scenarioId": 7,
             "umaId": 101901,
             "umaStar": 3,
-            "turn": 32,
+            "turn": 31,
             "vital": 80,
             "maxVital": 100,
             "motivation": 3,
@@ -348,7 +348,7 @@ mod tests {
         uaf_cfg.search.search_n = 0;
         let value = decide_frame(FRAME, &params, &uaf_cfg, data.clone(), 0)?;
         assert_eq!(value["type"], json!("decision"));
-        assert_eq!(value["turn"], json!(32));
+        assert_eq!(value["turn"], json!(31));
         assert!(value["action_index"].as_u64().expect("下标") < uaf_core::game::MAX_ACTION_TYPE as u64);
         assert_eq!(value["scenario_extra"]["distilled_active"], json!(false));
         assert_eq!(value["scenario_extra"]["xiangtan_remain"], json!(2));

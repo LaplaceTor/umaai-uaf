@@ -34,9 +34,7 @@ impl UafGame {
 
         for (idx, person) in persons.into_iter().enumerate() {
             if let Some(card) = self.base.deck.get(idx)
-                && (card.card_id == RYOKA_SSR_CARD_ID
-                    || card.card_id == RYOKA_R_CARD_ID
-                    || card.card_type == 5)
+                && (card.card_id == RYOKA_SSR_CARD_ID || card.card_id == RYOKA_R_CARD_ID)
             {
                 let is_ssr = card.card_id == RYOKA_SSR_CARD_ID || card.data.rarity >= 3;
                 let rank = (card.rank as usize).min(4);
@@ -134,7 +132,11 @@ impl UafGame {
             }
             let absent_weight = match p.person_type {
                 PersonType::ScenarioCard | PersonType::TeamCard | PersonType::OtherFriend => {
-                    if guyou { 50.0 } else { 100.0 }
+                    if guyou {
+                        50.0
+                    } else {
+                        100.0
+                    }
                 }
                 PersonType::Yayoi | PersonType::Reporter | PersonType::Npc => 200.0,
                 PersonType::Card => continue,
@@ -167,11 +169,9 @@ impl UafGame {
             if p.person_type != PersonType::Card {
                 continue;
             }
-            let deyilv = self
-                .base
-                .deck
-                .get(idx)
-                .map_or(0.0, |c| f64::from(c.calc_threshold_effect(&self.base.deck).deyilv).max(0.0));
+            let deyilv = self.base.deck.get(idx).map_or(0.0, |c| {
+                f64::from(c.calc_threshold_effect(&self.base.deck).deyilv).max(0.0)
+            });
             let absent = if guyou { 25.0 } else { 50.0 };
             let mut weights = [100.0, 100.0, 100.0, 100.0, 100.0, absent];
             if (0..5).contains(&p.train_type) {

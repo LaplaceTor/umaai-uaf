@@ -37,14 +37,20 @@ fn make_blank_game() -> Result<UafGame> {
 fn training_preview_reflects_link_red_blue_buff_and_xiahesu() -> Result<()> {
     let mut game = make_blank_game()?;
     // 盘面设为 3 蓝 1 红 1 黄：速/耐/力为蓝，根为红，智为黄
-    game.uaf.training_color = [Color::Blue, Color::Blue, Color::Blue, Color::Red, Color::Yellow];
+    game.uaf.training_color = [
+        Color::Blue,
+        Color::Blue,
+        Color::Blue,
+        Color::Red,
+        Color::Yellow,
+    ];
     let base_preview = game.preview_training();
-    // 3 蓝连击：速训(0)基础 [12,0,1,0,0,6]，连击 +1 耐 +1 力 +2 PT，主属性 ×1.20
+    // 3 蓝连击：速训(0)基础 [12,0,1,0,0,6]，连击 +1 耐 +1 力 +3 PT（リンク数×1），主属性 ×1.20
     assert_eq!(base_preview.train_value_lower[0], [12, 0, 1, 0, 0, 6]);
     assert_eq!(base_preview.train_value[0][0], 14); // floor(12 * 1.20)
     assert_eq!(base_preview.train_value[0][1], 1);
     assert_eq!(base_preview.train_value[0][2], 2);
-    assert_eq!(base_preview.train_value[0][5], 8);
+    assert_eq!(base_preview.train_value[0][5], 9);
     // 体力消耗：15 + (3 - 1) = 17
     assert_eq!(base_preview.vital_change[0], -17);
     assert_eq!(base_preview.fail_rate[0], 0);
@@ -52,14 +58,17 @@ fn training_preview_reflects_link_red_blue_buff_and_xiahesu() -> Result<()> {
     // 激活红 Buff（3 同色 +45% 主属性）
     game.uaf.buff_num[1] = 2;
     let red_preview = game.preview_training();
-    assert_eq!(red_preview.train_value[0][0], (14.0 * 1.45_f64).floor() as i32);
+    assert_eq!(
+        red_preview.train_value[0][0],
+        (12.0 * 1.20 * 1.45_f64).floor() as i32
+    );
 
     // 激活蓝 Buff（五维 + floor(level_gain/2)+1，PT +20；空人头 level_gain=3 → +2）
     game.uaf.buff_num[1] = 0;
     game.uaf.buff_num[0] = 2;
     let blue_preview = game.preview_training();
     assert_eq!(blue_preview.train_value[0][0], 14 + 2);
-    assert_eq!(blue_preview.train_value[0][5], 8 + 20);
+    assert_eq!(blue_preview.train_value[0][5], 9 + 20);
 
     // 夏合宿（turn=36）：设施强制 Lv5，3 同色连击倍率 +30%（非夏合宿 +20%）
     game.uaf.buff_num = [0; 3];
@@ -127,21 +136,204 @@ fn five_tournaments_and_turn_77_all_win_settlement() -> Result<()> {
         game.stage = Stage::End;
         game.set_rule_master(1000 + idx as u64);
         game.run_stage(&RandomTrainer, &mut decision)?;
-        assert_eq!(game.uaf.xiangtan_remain, 3, "第 {} 届运动会后应重置相谈为 3", idx + 1);
+        assert_eq!(
+            game.uaf.xiangtan_remain,
+            3,
+            "第 {} 届运动会后应重置相谈为 3",
+            idx + 1
+        );
     }
 
-    // 5 届均 15 胜 -> 终局 turn 77 发放全胜奖励（+55 全属性 +140 PT + 爆熱のキラメキ！Lv3）+ 1200 级（+60 PT）
+    // 5 届均 15 胜 -> 终局 turn 77 发放全胜奖励（+55 全属性 +140 PT + 爆熱のキラメキ！Lv3，无重复 1200 级 PT 折算）
     let pt_before_77 = game.base.uma.skill_pt;
     let hints_before_77 = game.base.uma.total_hints;
     game.base.turn = MAX_TURN;
     game.stage = Stage::End;
     game.set_rule_master(7777);
     game.run_stage(&RandomTrainer, &mut decision)?;
-    // URA3(80) + 记者<40(5) + 全胜(140) + 1200级(60) + 结尾基础(30) = +315 PT
-    assert_eq!(game.base.uma.skill_pt - pt_before_77, 315);
+    // URA3(80) + 记者<40(5) + 全胜(140) + 结尾基础(30) = +255 PT
+    assert_eq!(game.base.uma.skill_pt - pt_before_77, 255);
     assert_eq!(game.base.uma.total_hints - hints_before_77, 3);
     assert_eq!(game.view().color_win_count, [25, 25, 25]);
     assert!(!game.view().have_lose);
+    Ok(())
+}
+
+#[test]
+fn turn_23_and_47_do_not_double_grant_new_year_rewards() -> Result<()> {
+    let mut game = make_blank_game()?;
+    // 设全 15 项 1 级（0 胜，运动会不回体），体力 50（若误触发新年回体就会变 70/80）
+    game.uaf.training_level = [[1; 5]; 3];
+    game.base.uma.vital = 50;
+    game.base.turn = 23;
+    game.stage = Stage::End;
+    game.set_rule_master(23);
+    let mut rng = StdRng::seed_from_u64(23);
+    game.run_stage(&RandomTrainer, &mut rng)?;
+    assert_eq!(
+        game.base.uma.vital, 50,
+        "turn=23 End 不应硬编码发放经典年新年回体"
+    );
+
+    game.base.turn = 47;
+    game.stage = Stage::End;
+    game.set_rule_master(47);
+    game.run_stage(&RandomTrainer, &mut rng)?;
+    assert_eq!(
+        game.base.uma.vital, 50,
+        "turn=47 End 不应硬编码发放古马年新年回体"
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_preserves_base_status_fields_and_infers_buff_activated() -> Result<()> {
+    let Some(engine_dir) = testing::static_data_dir() else {
+        return Ok(());
+    };
+    umaai_core::Data::init(&engine_dir)?;
+    let cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+    let race_grades = cfg.race_grades()?.to_vec();
+    let params = umaai::protocol::BaseParams {
+        extra_count: cfg.inherit().extra_count,
+        race_grades: &race_grades,
+        friend_chara_id: uaf_core::game::distribute::RYOKA_CHARA_ID,
+        friend_first_event: 0,
+    };
+    let data = Arc::new(UafData::load(testing::data_dir())?);
+    // 仅在 baseGame 提供理事长/记者羁绊、personDistribution(102/103/111)、persons.isHint，并省略 uaf_buffActivated
+    let frame = r#"{
+        "baseGame": {
+            "scenarioId": 7,
+            "umaId": 101901,
+            "umaStar": 3,
+            "turn": 30,
+            "vital": 80,
+            "maxVital": 100,
+            "motivation": 3,
+            "fiveStatus": [300, 200, 150, 100, 100],
+            "fiveStatusLimit": [2200, 1800, 1800, 1800, 1400],
+            "skillPt": 100,
+            "skillScore": 0,
+            "totalHints": 21,
+            "trainLevelCount": [0, 0, 0, 0, 0],
+            "failureRateBias": 0,
+            "isIll": false,
+            "isQieZhe": false,
+            "isAiJiao": false,
+            "zhongMaBlueCount": [1, 0, 0, 0, 0],
+            "isRacing": false,
+            "cardId": [302424],
+            "persons": [{"friendship": 85, "isHint": true}],
+            "personDistribution": [[0, 102], [103], [111], [], []],
+            "lockedTrainingId": -1,
+            "friendship_noncard_yayoi": 65,
+            "friendship_noncard_reporter": 45,
+            "friend_stage": 0,
+            "friend_outgoingUsed": 0,
+            "playing_state": 1
+        },
+        "uaf_trainingColor": [1, 1, 2, 2, 3],
+        "uaf_trainingLevel": [20, 20, 20, 20, 20, 15, 15, 15, 15, 15, 10, 10, 10, 10, 10]
+    }"#;
+    let status = umaai::protocol::parse_base_status(frame)?;
+    let (mut game, _) = UafGame::from_frame_json(frame, &status, &params, data)?;
+    assert!(game.persons[0].is_hint, "应保留 baseGame.persons[].isHint");
+    let yayoi = game
+        .persons
+        .iter()
+        .find(|p| p.person_type == PersonType::Yayoi)
+        .expect("理事长人头");
+    let reporter = game
+        .persons
+        .iter()
+        .find(|p| p.person_type == PersonType::Reporter)
+        .expect("记者人头");
+    assert_eq!(yayoi.friendship, 65, "应保留理事长羁绊");
+    assert_eq!(reporter.friendship, 45, "应保留记者羁绊");
+    assert_eq!(
+        game.base.distribution[0].len(),
+        2,
+        "应保留并映射 baseGame.personDistribution"
+    );
+    assert_eq!(game.base.distribution[1].len(), 1);
+    assert_eq!(game.base.distribution[2].len(), 1);
+    // 蓝=100(2档), 红=75(1档), 黄=50(1档) -> 缺省 uaf_buffActivated 时应推导为 [2, 1, 1]，End 不重发 Buff
+    assert_eq!(game.uaf.buff_activated, [2, 1, 1]);
+    game.stage = Stage::End;
+    game.set_rule_master(30);
+    let mut rng = StdRng::seed_from_u64(30);
+    game.run_stage(&RandomTrainer, &mut rng)?;
+    assert_eq!(
+        game.uaf.buff_num,
+        [0, 0, 0],
+        "不应重复补发历史 50 级档位 Buff"
+    );
+    Ok(())
+}
+
+#[test]
+fn locked_training_restricts_actions_and_disables_link_training() -> Result<()> {
+    let mut game = make_blank_game()?;
+    game.uaf.training_color = [Color::Blue; 5];
+    game.uaf.xiangtan_remain = 0;
+    game.uaf.locked_training = Some(0);
+
+    // 仅允许锁定训练 0（及非训练动作），不允许其他训练 1..=4
+    assert!(game.is_action_legal(Action::Train {
+        train: 0,
+        xiangtan: Xiangtan::None
+    }));
+    assert!(!game.is_action_legal(Action::Train {
+        train: 1,
+        xiangtan: Xiangtan::None
+    }));
+
+    // 即使 5 槽全蓝，训练限制下不触发 Link：主属性不吃 +30% 倍率、无副属性连击、体耗为单训 -15
+    let preview = game.preview_training();
+    assert_eq!(preview.train_value[0], [12, 0, 1, 0, 0, 6]);
+    assert_eq!(preview.vital_change[0], -15);
+
+    // 执行训练 0 仅提升训练 0 的竞技等级，同色其他槽不变
+    let mut rng = StdRng::seed_from_u64(5);
+    game.apply_root_action(
+        &Action::Train {
+            train: 0,
+            xiangtan: Xiangtan::None,
+        },
+        &mut rng,
+    )?;
+    assert_eq!(game.uaf.training_level[0], [4, 1, 1, 1, 1]);
+
+    // 推进到下一回合自动清除训练限制
+    game.stage = Stage::End;
+    assert!(game.next());
+    assert_eq!(game.uaf.locked_training, None);
+    Ok(())
+}
+
+#[test]
+fn race_turn_costs_vital_and_respects_race_grades() -> Result<()> {
+    let mut game = make_blank_game()?;
+    // URA1 (turn 73) 恒为比赛回合：list_actions 为空，End 扣 15 体力
+    game.base.turn = 73;
+    game.base.uma.vital = 80;
+    assert!(game.list_actions()?.is_empty());
+    game.stage = Stage::End;
+    game.set_rule_master(73);
+    let mut rng = StdRng::seed_from_u64(73);
+    game.run_stage(&RandomTrainer, &mut rng)?;
+    assert_eq!(game.base.uma.vital, 65, "URA 比赛回合应扣除 15 体力");
+
+    // 注入赛程等级表：turn 14 等级 0（无比赛）禁自选赛，turn 15 等级 1（G1）允许自选赛
+    let mut grades = vec![0; 72];
+    grades[15] = 1;
+    game.base.race_grades = Arc::new(grades);
+    game.base.turn = 14;
+    game.stage = Stage::Train;
+    assert!(!game.is_action_legal(Action::Race));
+    game.base.turn = 15;
+    assert!(game.is_action_legal(Action::Race));
     Ok(())
 }
 
@@ -206,6 +398,9 @@ fn full_78_turn_fixed_seed_is_bit_deterministic() -> Result<()> {
     assert_eq!(g1, g2, "同一种子两局 78 回合推进必须逐位一致");
     assert_eq!(g1.turn(), MAX_TURN);
     assert_eq!(g1.stage, Stage::End);
-    assert!(g1.uaf.total_level() > 15, "整局训练后竞技总等级应高于初值 15");
+    assert!(
+        g1.uaf.total_level() > 15,
+        "整局训练后竞技总等级应高于初值 15"
+    );
     Ok(())
 }

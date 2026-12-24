@@ -83,7 +83,7 @@ pub fn marginal_vital_value(turn: i32, vital: i32, max_vital: i32) -> f64 {
     w
 }
 
-/// 评估单个竞技等级增量对运动会胜线、50 级 Buff 阈值与 1200 总等级的综合价值
+/// 评估单个竞技等级增量对运动会胜线与 50 级 Buff 阈值的综合价值
 #[must_use]
 fn evaluate_level_gains(
     game: &UafGame,
@@ -110,8 +110,8 @@ fn evaluate_level_gains(
         }
         added_total += eff_gain;
 
-        // 基础成长分（前期发育价值高，71 回合后仅冲 1200 总等级）
-        let base_per_lv = if game.turn() <= 71 { 7.5 } else { 2.0 };
+        // 基础成长分（第 5 届运动会 turn=71 结束后，竞技等级不再产生终局奖励）
+        let base_per_lv = if game.turn() <= 71 { 7.5 } else { 0.0 };
         score += f64::from(eff_gain) * base_per_lv * weights.level_scale;
 
         // 下一届运动会胜线缺口追赶
@@ -149,12 +149,6 @@ fn evaluate_level_gains(
         }
         // 越接近 50 档越有推进价值
         score += f64::from(added_total) * 1.2 * weights.buff_tier_scale;
-    }
-
-    // 1200 总等级终局门槛（60 PT vs 20 PT）
-    let total_before = game.uaf.total_level();
-    if total_before < 1200 && total_before + added_total >= 1200 {
-        score += 90.0 * weights.level_scale;
     }
 
     score
@@ -272,7 +266,11 @@ pub fn evaluate_training_action_with_config(
 
     // 5. 失败惩罚（小失败 + 失败率 >= 20% 时的大失败风险）
     let small_fail_pen = 180.0 + if uma.motivation > 1 { 65.0 } else { 0.0 };
-    let big_fail_p = if preview.fail_rate[train] >= 20 { fail_p } else { 0.0 };
+    let big_fail_p = if preview.fail_rate[train] >= 20 {
+        fail_p
+    } else {
+        0.0
+    };
     let fail_pen = fail_p * (small_fail_pen + big_fail_p * 320.0) * weights.fail_penalty_scale;
 
     // 6. 相谈机会成本（越临近重置越便宜）
@@ -319,7 +317,11 @@ pub fn evaluate_non_train_action_with_config(
     let uma = game.uma();
     let pt_w = skill_eval::marginal_pt_weight_for_game(game, skill_cfg) * weights.pt_scale;
     // 非训练动作自带下回合训练等级 +3 的蓄力红利
-    let charge_bonus = if turn < 71 { 38.0 * weights.level_scale } else { 0.0 };
+    let charge_bonus = if turn < 71 {
+        38.0 * weights.level_scale
+    } else {
+        0.0
+    };
     let mot_value = |gain: i32| -> f64 {
         let eff = (uma.motivation + gain).min(5) - uma.motivation;
         if eff <= 0 {
@@ -352,25 +354,34 @@ pub fn evaluate_non_train_action_with_config(
         Action::Outgoing => {
             if game.uaf.can_ryoka_outgoing() {
                 let stage = game.uaf.ryoka.outgoing_used;
-                let (base_vital, base_stat, base_pt, mot) = match stage {
+                let (base_vital, base_stat, hint_lv, mot) = match stage {
                     0 => (35, 15, 0, 1),
                     1 => (30, 20, 0, 1),
-                    2 => (50, 0, 0, 1),
+                    2 => {
+                        let vital_headroom = uma.max_vital - uma.vital;
+                        let spd_headroom = uma.five_status_limit[0] - uma.five_status[0];
+                        if vital_headroom < 25 && spd_headroom >= 35 {
+                            (0, 45, 0, 1)
+                        } else {
+                            (50, 0, 0, 1)
+                        }
+                    }
                     3 => (30, 25, 0, 1),
-                    _ => (39, 26, 64, 1),
+                    _ => (39, 26, 1, 1),
                 };
                 let vital_g = (f64::from(base_vital) * game.uaf.ryoka.vital_bonus).floor() as i32;
                 let stat_g = (f64::from(base_stat) * game.uaf.ryoka.status_bonus).floor() as i32;
-                // 全 15 项竞技等级 +1 在 UAF 中价值极高
+                // 全 15 项竞技等级 +1 在第 5 届运动会前价值极高，71 回合后清零
                 let all_15_lv_bonus = if turn <= 71 {
                     15.0 * 11.0 * weights.ryoka_outgoing_scale
                 } else {
-                    30.0 * weights.ryoka_outgoing_scale
+                    0.0
                 };
+                let hint_bonus = f64::from(hint_lv) * 35.0 * weights.hint_scale;
                 vital_gain_value(vital_g)
                     + mot_value(mot)
                     + f64::from(stat_g) * 2.2 * weights.status_scale
-                    + f64::from(base_pt) * pt_w
+                    + hint_bonus
                     + all_15_lv_bonus
                     + charge_bonus
             } else {
@@ -379,12 +390,22 @@ pub fn evaluate_non_train_action_with_config(
         }
         Action::Race => {
             let mul = 1.0 + 0.01 * f64::from(uma.race_bonus);
-            let stat = (2.0 * mul).floor();
-            let pt = (35.0 * mul).floor();
+            let (stat_total, pt) = if let Some(grade) = game.base.race_grade() {
+                let (rand_stat, basic_pt) = match grade {
+                    1 => (10.0, 45.0),
+                    2 | 3 => (8.0, 35.0),
+                    _ => (5.0, 30.0),
+                };
+                ((rand_stat * mul).floor(), (basic_pt * mul).floor())
+            } else {
+                ((2.0 * mul).floor() * 5.0, (35.0 * mul).floor())
+            };
             let vital_cost = 15.0
                 * marginal_vital_value(turn, (uma.vital - 8).max(0), uma.max_vital)
                 * weights.vital_cost_scale;
-            stat * 5.0 * 1.9 * weights.status_scale + pt * pt_w + mot_value(1) * 0.1 - vital_cost + charge_bonus - 45.0
+            stat_total * 1.9 * weights.status_scale + pt * pt_w + mot_value(1) * 0.1 - vital_cost
+                + charge_bonus
+                - 45.0
         }
         Action::Clinic => {
             if !game.is_ill() {
@@ -407,7 +428,11 @@ pub fn score_actions(game: &UafGame, actions: &[Action]) -> Vec<f64> {
 
 /// 批量为当前合法动作列表打分（使用 `UafConfig` 中的动态权重与技能池凹函数配置）
 #[must_use]
-pub fn score_actions_with_config(game: &UafGame, actions: &[Action], config: &UafConfig) -> Vec<f64> {
+pub fn score_actions_with_config(
+    game: &UafGame,
+    actions: &[Action],
+    config: &UafConfig,
+) -> Vec<f64> {
     let mut cached_colors: [Option<[Color; 5]>; 10] = [None; 10];
     let mut cached_previews: [Option<TrainingPreview>; 10] = Default::default();
     let mut scores = Vec::with_capacity(actions.len());
@@ -430,7 +455,12 @@ pub fn score_actions_with_config(game: &UafGame, actions: &[Action], config: &Ua
                     &config.skill_eval,
                 )
             }
-            other => evaluate_non_train_action_with_config(game, other, &config.value, &config.skill_eval),
+            other => evaluate_non_train_action_with_config(
+                game,
+                other,
+                &config.value,
+                &config.skill_eval,
+            ),
         };
         scores.push(s);
     }
@@ -439,7 +469,11 @@ pub fn score_actions_with_config(game: &UafGame, actions: &[Action], config: &Ua
 
 /// 评估单个事件选项（可能含多概率分支）的期望启发式价值
 #[must_use]
-pub fn evaluate_event_choice_group(game: &UafGame, outcomes: &[EventChoice], config: &UafConfig) -> f64 {
+pub fn evaluate_event_choice_group(
+    game: &UafGame,
+    outcomes: &[EventChoice],
+    config: &UafConfig,
+) -> f64 {
     if outcomes.is_empty() {
         return f64::NEG_INFINITY;
     }
@@ -468,7 +502,9 @@ pub fn evaluate_event_choice_group(game: &UafGame, outcomes: &[EventChoice], con
                 let cur = uma.five_status[i];
                 let limit = uma.five_status_limit[i];
                 let eff = (cur + delta).clamp(0, limit) - cur;
-                score += f64::from(eff) * marginal_status_weight(turn, cur, limit) * weights.status_scale;
+                score += f64::from(eff)
+                    * marginal_status_weight(turn, cur, limit)
+                    * weights.status_scale;
             }
         }
 
@@ -525,12 +561,15 @@ pub fn evaluate_event_choice_group(game: &UafGame, outcomes: &[EventChoice], con
             if flags.good_trainer && !uma.flags.good_trainer {
                 score += 80.0 + remaining * 1.5;
             }
-            if (flags.bad_trainer && !uma.flags.bad_trainer) || (!flags.ill.is_empty() && uma.flags.ill.is_empty()) {
+            if (flags.bad_trainer && !uma.flags.bad_trainer)
+                || (!flags.ill.is_empty() && uma.flags.ill.is_empty())
+            {
                 score -= 180.0 + remaining * 3.5;
             }
         }
         if let Some(flags) = &c.remove_flags
-            && ((flags.bad_trainer && uma.flags.bad_trainer) || (!flags.ill.is_empty() && !uma.flags.ill.is_empty()))
+            && ((flags.bad_trainer && uma.flags.bad_trainer)
+                || (!flags.ill.is_empty() && !uma.flags.ill.is_empty()))
         {
             score += 180.0 + remaining * 3.5;
         }
@@ -542,7 +581,11 @@ pub fn evaluate_event_choice_group(game: &UafGame, outcomes: &[EventChoice], con
 
 /// 根据期望启发式价值选择最优事件选项索引
 #[must_use]
-pub fn select_best_event_choice(game: &UafGame, choices: &[Vec<EventChoice>], config: &UafConfig) -> usize {
+pub fn select_best_event_choice(
+    game: &UafGame,
+    choices: &[Vec<EventChoice>],
+    config: &UafConfig,
+) -> usize {
     if choices.len() <= 1 {
         return 0;
     }
@@ -619,11 +662,21 @@ mod tests {
         let mut game = make_test_game(20, 70);
         let cfg = UafConfig::default();
         assert_eq!(
-            evaluate_non_train_action_with_config(&game, Action::Clinic, &cfg.value, &cfg.skill_eval),
+            evaluate_non_train_action_with_config(
+                &game,
+                Action::Clinic,
+                &cfg.value,
+                &cfg.skill_eval
+            ),
             f64::NEG_INFINITY
         );
         game.base.uma.flags.bad_trainer = true;
-        let score = evaluate_non_train_action_with_config(&game, Action::Clinic, &cfg.value, &cfg.skill_eval);
+        let score = evaluate_non_train_action_with_config(
+            &game,
+            Action::Clinic,
+            &cfg.value,
+            &cfg.skill_eval,
+        );
         assert!(score > 300.0, "生病时治病估值应显著为正: {score}");
     }
 }
