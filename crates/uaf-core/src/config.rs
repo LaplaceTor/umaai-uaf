@@ -76,6 +76,8 @@ pub struct SkillEvalConfig {
     pub pool_base_cost: f64,
     /// 继承新增技能数先验
     pub inherit_skill_count: f64,
+    /// 每次继承期望新增白因子折扣等级（两次继承合计 ×2，与 `inherit_skill_count` 分子分母对齐）
+    pub inherit_hint_per_wave: f64,
     /// 第三年继承后固定尾部新增技能数估计
     pub post_inherit_fixed_tail: f64,
     /// 缺失卡技能数去重系数
@@ -171,6 +173,7 @@ pub struct SkillEvalConfigOverlay {
     pool_skill_count: Option<f64>,
     pool_base_cost: Option<f64>,
     inherit_skill_count: Option<f64>,
+    inherit_hint_per_wave: Option<f64>,
     post_inherit_fixed_tail: Option<f64>,
     fallback_card_dedup_ratio: Option<f64>,
     fallback_base_cost: Option<f64>,
@@ -265,6 +268,9 @@ impl OverlayConfig for UafConfig {
             }
             if let Some(v) = se.inherit_skill_count {
                 self.skill_eval.inherit_skill_count = v;
+            }
+            if let Some(v) = se.inherit_hint_per_wave {
+                self.skill_eval.inherit_hint_per_wave = v;
             }
             if let Some(v) = se.post_inherit_fixed_tail {
                 self.skill_eval.post_inherit_fixed_tail = v;
@@ -389,6 +395,10 @@ impl UafConfig {
             "skill_eval.pool_base_cost 必须 > 0"
         );
         ensure!(
+            se.inherit_hint_per_wave.is_finite() && se.inherit_hint_per_wave >= 0.0,
+            "skill_eval.inherit_hint_per_wave 必须为有限非负数"
+        );
+        ensure!(
             se.knee_ratio.is_finite() && se.knee_ratio > 0.0 && se.knee_ratio < 1.0,
             "skill_eval.knee_ratio 必须在 (0, 1) 内"
         );
@@ -427,6 +437,7 @@ impl Default for SkillEvalConfig {
             pool_skill_count: 75.0,
             pool_base_cost: 12500.0,
             inherit_skill_count: 15.0,
+            inherit_hint_per_wave: 12.0,
             post_inherit_fixed_tail: 7.0,
             fallback_card_dedup_ratio: 0.85,
             fallback_base_cost: 165.0,
@@ -472,7 +483,7 @@ impl Default for UafConfig {
                 apex: ApexConfig {
                     enabled: true,
                     temperature: 1500.0,
-                    ref_score: 37000.0,
+                    ref_score: 38500.0,
                     min_ess_ratio: 0.15,
                 },
             },

@@ -9,12 +9,16 @@ use rand::seq::IndexedRandom;
 use umaai_core::gamedata::{EventData, TriggerType};
 use umasim::game::{Game, PersonType, Trainer, sample_bucket};
 
+use super::train::HINT_EFFICIENCY;
 use super::{RyokaKind, UafGame, UafState};
+use crate::config::SkillEvalConfig;
+use crate::value::{marginal_status_weight, marginal_vital_value};
 
 /// 全局只读事件与常量缓存（首次初始化，消除热路径 `Data::get()`、线性扫表与 `EventData` 克隆）
 pub(crate) struct CachedEventData {
     pub(crate) event_dist: [f64; 4],
     pub(crate) hint_attr: f64,
+    pub(crate) extra_train: f64,
     pub(crate) base_hint_rate: f64,
     pub(crate) max_hint_per_card: i32,
     pub(crate) hint_event_value: [[i32; 6]; 5],
@@ -64,7 +68,8 @@ pub(crate) fn cached_event_data() -> Option<&'static CachedEventData> {
     }
     let built = CachedEventData {
         event_dist: data.consts.get_event_distribution(),
-        hint_attr: data.event_prob("hint_attr").unwrap_or(0.25).clamp(0.0, 1.0),
+        hint_attr: data.event_prob("hint_attr").unwrap_or(0.167).clamp(0.0, 1.0),
+        extra_train: data.event_prob("extra_train").unwrap_or(0.15).clamp(0.0, 1.0),
         base_hint_rate: (data.consts.base_hint_rate / 100.0).clamp(0.0, 1.0),
         max_hint_per_card: data.consts.max_hint_per_card,
         hint_event_value,
@@ -106,6 +111,32 @@ impl UafGame {
         Ok(())
     }
 
+    /// 抽取可用支援卡连续事件下标（8001 / 8002 / 8003，各上限 5 且后段不超过前段）
+    pub(crate) fn pick_card_event_index(
+        &self,
+        card_events_len: usize,
+        rng: &mut impl Rng,
+    ) -> Option<usize> {
+        let t0 = *self.base.events.get(&8001).unwrap_or(&0);
+        let t1 = *self.base.events.get(&8002).unwrap_or(&0);
+        let t2 = *self.base.events.get(&8003).unwrap_or(&0);
+        let mut avail = [0usize; 3];
+        let mut alen = 0usize;
+        if t0 < 5 && card_events_len > 0 {
+            avail[alen] = 0;
+            alen += 1;
+        }
+        if t1 < t0 && card_events_len > 1 {
+            avail[alen] = 1;
+            alen += 1;
+        }
+        if t2 < t1 && card_events_len > 2 {
+            avail[alen] = 2;
+            alen += 1;
+        }
+        avail[..alen].choose(rng).copied()
+    }
+
     /// `Stage::Begin` 零克隆事件管线（行为、随机消费与 `generate_events` + `apply_event` 逐位一致）
     pub(crate) fn run_begin_events<T: Trainer<Self>>(
         &mut self,
@@ -113,10 +144,13 @@ impl UafGame {
         decision: &mut StdRng,
         rng: &mut impl Rng,
     ) -> Result<()> {
+        let turn = self.base.turn;
         let Some(cache) = cached_event_data() else {
+            if turn == 24 {
+                self.handle_ryoka_fixed_event();
+            }
             return Ok(());
         };
-        let turn = self.base.turn;
         // ① 固定回合事件（O(1) 查表，零克隆）
         if !cache.has_random_story && (0..80).contains(&turn) {
             let fixed = &cache.story_by_turn[turn as usize];
@@ -126,6 +160,9 @@ impl UafGame {
                         let choice = trainer.select_choice(self, &ev.choices, decision)?;
                         self.apply_event_ref(ev, None, choice, rng)?;
                     }
+                }
+                if turn == 24 {
+                    self.handle_ryoka_fixed_event();
                 }
                 return Ok(());
             }
@@ -137,7 +174,13 @@ impl UafGame {
                     self.apply_event_ref(&event, None, choice, rng)?;
                 }
             }
+            if turn == 24 {
+                self.handle_ryoka_fixed_event();
+            }
             return Ok(());
+        }
+        if turn == 24 {
+            self.handle_ryoka_fixed_event();
         }
 
         // ② 合宿与引擎禁事件回合抑制随机事件（O(1) 位掩码）
@@ -164,24 +207,7 @@ impl UafGame {
                 let Some(&pid) = buf[..len].choose(rng) else {
                     return Ok(());
                 };
-                let t0 = *self.base.events.get(&8001).unwrap_or(&0);
-                let t1 = *self.base.events.get(&8002).unwrap_or(&0);
-                let t2 = *self.base.events.get(&8003).unwrap_or(&0);
-                let mut avail = [0usize; 3];
-                let mut alen = 0usize;
-                if t0 < 5 {
-                    avail[alen] = 0;
-                    alen += 1;
-                }
-                if t1 < t0 {
-                    avail[alen] = 1;
-                    alen += 1;
-                }
-                if t2 < t1 {
-                    avail[alen] = 2;
-                    alen += 1;
-                }
-                if let Some(&idx) = avail[..alen].choose(rng)
+                if let Some(idx) = self.pick_card_event_index(cache.card_events.len(), rng)
                     && let Some(ev) = cache.card_events.get(idx)
                     && !ev.choices.is_empty()
                 {
@@ -287,11 +313,27 @@ impl UafGame {
                 self.add_jiban(pid, 5);
             }
             2 => {
-                // 第 3 段双选项均给干劲 +1：上选项「回 50 体力」vs 下选项「+45 基础速度（满破 +54 速）」
-                let vital_headroom = self.base.uma.max_vital - self.base.uma.vital;
-                let spd_headroom =
-                    self.base.uma.five_status_limit[0] - self.base.uma.five_status[0];
-                if vital_headroom < 25 && spd_headroom >= 35 {
+                // 第 3 段双选项均给干劲 +1：上选项「回 50 体力」vs 下选项「+45 基础速度」按实时边际分择优
+                let vital_gain = (50.0 * self.uaf.ryoka.vital_bonus).floor() as i32;
+                let eff_vital = vital_gain.min((self.base.uma.max_vital - self.base.uma.vital).max(0));
+                let vital_val = f64::from(eff_vital)
+                    * marginal_vital_value(
+                        self.base.turn,
+                        self.base.uma.vital,
+                        self.base.uma.max_vital,
+                    );
+                let spd_gain = (45.0 * self.uaf.ryoka.status_bonus).floor() as i32;
+                let eff_spd = spd_gain.min(
+                    (self.base.uma.five_status_limit[0] - self.base.uma.five_status[0]).max(0),
+                );
+                let spd_val = f64::from(eff_spd)
+                    * marginal_status_weight(
+                        self.base.turn,
+                        self.base.uma.five_status[0],
+                        self.base.uma.five_status_limit[0],
+                    )
+                    * 0.65;
+                if spd_val > vital_val {
                     self.add_status_friend(0, 45);
                 } else {
                     self.add_vital_friend(50);
@@ -331,13 +373,13 @@ impl UafGame {
         Ok(())
     }
 
-    /// 凉花固定事件（`turn = 23` 年末与 `turn = 77` 终局，对齐 `Game.cpp:801-835`）
+    /// 凉花固定事件（`turn = 24` 经典年新年与 `turn = 77` 终局）
     pub(crate) fn handle_ryoka_fixed_event(&mut self) {
         if self.uaf.ryoka.kind == RyokaKind::None || self.uaf.ryoka.stage < 2 {
             return;
         }
         match self.base.turn {
-            23 => {
+            24 => {
                 self.base.uma.max_vital = (self.base.uma.max_vital + 4).min(120);
                 self.add_vital_friend(10);
                 self.base.uma.add_motivation(1);
@@ -372,7 +414,7 @@ impl UafGame {
         self.base.uma.skill_pt += pt;
     }
 
-    /// 继承结算（`turn = 29` 与 `turn = 53`，对齐 `Game.cpp:1270-1288`）
+    /// 继承结算（`turn = 29` 与 `turn = 53`，含属性、PT、上限与白因子折扣 Hint）
     fn run_inherit(&mut self, rng: &mut impl Rng) {
         let blue = self.base.inherit.blue_count;
         let extra = self.base.inherit.extra_count;
@@ -383,6 +425,15 @@ impl UafGame {
             self.add_uaf_status(i, (factor * f64::from(extra[i])).floor() as i32);
         }
         self.base.uma.skill_pt += ((0.5 + 0.5 * factor) * f64::from(extra[5])).floor() as i32;
+
+        // 继承白因子折扣等级（与 skill_eval 分母 inherit_skill_count 对齐，经 hint_efficiency 进位入账）
+        let nominal_hints = (factor * SkillEvalConfig::default().inherit_hint_per_wave).max(0.0);
+        if nominal_hints > 0.0 {
+            let scaled = nominal_hints * HINT_EFFICIENCY + f64::from(self.uaf.hint_carry);
+            let eff = scaled.floor().max(0.0) as i32;
+            self.uaf.hint_carry = (scaled - f64::from(eff)) as f32;
+            self.base.uma.total_hints += eff;
+        }
 
         let limit_gain = self.base.inherit.inherit_limit(rng);
         for (limit, gain) in self.base.uma.five_status_limit.iter_mut().zip(limit_gain) {
@@ -417,7 +468,6 @@ impl UafGame {
             }
             23 => {
                 self.run_competition(0)?;
-                self.handle_ryoka_fixed_event();
             }
             29 => {
                 self.run_inherit(rng);

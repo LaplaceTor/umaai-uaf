@@ -114,12 +114,14 @@ impl Game for UafGame {
                 let Some(&pid) = buf[..len].choose(rng) else {
                     return Vec::new();
                 };
-                self.base
-                    .generate_card_event(pid as i32, rng)
-                    .ok()
-                    .flatten()
-                    .into_iter()
-                    .collect()
+                if let Some(idx) = self.pick_card_event_index(data.events.card_events.len(), rng)
+                    && let Some(mut ev) = data.events.card_events.get(idx).cloned()
+                {
+                    ev.person_index = Some(pid as i32);
+                    vec![ev]
+                } else {
+                    Vec::new()
+                }
             }
             1 => self
                 .base

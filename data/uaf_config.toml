@@ -17,9 +17,9 @@ unbiased_eval_n = 0
 
 [search.apex]
 enabled = true
-# 按 4 套当期 UAF 卡组 + UAF 专属背包标定 skill_eval 口径 search_n=1024 实测终局分分布标定
+# 按 4 套当期 UAF 卡组 + 机制对齐后 search_n=1024 实测终局分分布标定
 temperature = 1500.0
-ref_score = 37000.0
+ref_score = 38500.0
 # Kish 有效样本比例（ESS / N）低于该阈值时触发退化告警
 min_ess_ratio = 0.15
 
@@ -30,6 +30,7 @@ pool_skill_count = 75.0
 pool_base_cost = 12500.0
 # 动态技能池建模参数（按 4 套 UAF 卡组 2.5K–5K PT 精确最优购技能背包曲线拟合，配合 cardSkillPool.json 与在线 skillHints）
 inherit_skill_count = 15.0
+inherit_hint_per_wave = 12.0
 post_inherit_fixed_tail = 7.0
 fallback_card_dedup_ratio = 0.85
 fallback_base_cost = 165.0

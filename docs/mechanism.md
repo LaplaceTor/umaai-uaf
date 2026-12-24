@@ -9,7 +9,7 @@
 - **夏合宿**：`turn ∈ 36..=39` 与 `turn ∈ 60..=63`（训练设施强制 Lv5，即下标 4；连击副属性按 Lv5 取 3；禁止出行与治病，休息固定体力 +40、干劲 +1）。
 - **初始五维上限（1200 以上不减半坐标，与 `umaai-next` 一致）**：`[2200, 1800, 1800, 1800, 1400]`（游戏内显示 `1700 / 1500 / 1500 / 1500 / 1300`）。正向属性增量直接累加并在 > 1200 时向下偶数对齐；负向扣减在 > 1200 时按不折半（2 倍坐标）扣减。
 - **相谈次数**：开局 `3` 次；在 `turn = 11`（出道战）及每次运动会（`turn = 23 / 35 / 47 / 59 / 71`）结算时重置为 `3` 次。
-- **比赛与新年**：生涯目标赛与 URA 赛扣 15 体力并记入 `last_turn_not_train`；自选赛按赛程表 `race_grades` 校验可赛性与 G1/G2-3/OP 奖励；经典年/古马年新年事件统一由 `turn = 24 / 48` 的 `Stage::Begin`（`events.json` `4009 / 4010`）结算，避免双算。
+- **比赛与新年**：生涯目标赛与 URA 赛扣 15 体力并记入 `last_turn_not_train`（生涯目标赛基础 `(3, 45)` 吃 `race_bonus`）；自选赛按赛程表 `race_grades` 校验可赛性与 G1/G2-3/OP 奖励；经典年/古马年新年事件统一由 `turn = 24 / 48` 的 `Stage::Begin`（`events.json` `4009 / 4010`）结算，避免双算。
 
 ## 2. 动作空间与合法性（54 动作）
 
@@ -47,7 +47,7 @@
   - 连击基础 PT 统一 `+color_num`（`リンク数 × 1`）；
   - 原基础值为 0、因连击从 0 变正的副属性，吃 `card_mul` 但不吃支援卡副属性 bonus 与马娘成长率。
 - **训练值计算**：
-  1. 卡片效果经 `card.calc_training_effect(self, train)` 计算（含闪彩型 `unique_effect_type == 13`）。
+  1. 卡片效果经 `card.calc_training_effect(self, train)` 计算（含闪彩型 `unique_effect_type == 13`）；对引擎暂未实现的 `unique_effect_type == 16`（如 `[力]目白高峰`），在剧本侧按 `cardDB.json` `uniqueEffectParam` 与回合进度渐进补算（`T<12:0 / T<18:1 / T<24:2 / T>=24:cap`）。
   2. `card_mul = (1 + 0.05 * support_card_num) * (1 + 0.01 * xunlian) * (1 + 0.1 * (motivation - 3) * (1 + 0.01 * ganjing)) * prod(1 + 0.01 * youqing_shining)`（编成外非卡凉花不计入 `support_card_num`）。
   3. 下层：`lower_raw = min(floor((basic + bonus) * card_mul * uma_bonus), 100)`，再按 1200+ 偶数对齐得 `lower`。
   4. 从**未截断**的下层与连击基础值出发，主属性乘 `1 + 0.01 * link_num_bonus[color_num]`（常规 `[0,0,10,20,25,30]`，夏合宿 `[0,0,20,30,35,40]`）及红 Buff，全 6 项乘三色胜场总加成 `1 + 0.01 * uaf_training_bonus`，再加蓝 Buff 得 `total_f`。
@@ -57,8 +57,8 @@
   - 失败率二次公式：`x0 = 50.4`，`dif = max(0, x0 - vital)`，`f = clamp(0.025 * dif^2 + 1.25 * dif, 0, 99) * fail_rate_mul`，四舍五入后加 `failure_rate_bias` 并限幅 `[0, 100]`。
 - **PT 与 Hint 严格分离（对齐 `umaai-matsuri`）**：
   - 训练陪跑：理事长与编成外非卡凉花按羁绊 `<40 / <60 / <80 / >=80` 给予 `+2 / +3 / +4 / +5` 真实 PT（羁绊 `+7`），记者给予同档主属性（羁绊 `+9`）。
-  - 红点 Hint 严格分轨：`event_probs.hint_attr`（25%）给属性 Hint（纯属性，不加虚构 PT）；75% 技能 Hint 记入 `card.total_hints`（单卡上限 `5 * card_hint_skill_count`，缺省 60），经 `hint_efficiency = 0.92` 与小数结转 `hint_carry` 记入 `uma.total_hints`。
-  - 随机事件统一走引擎 `data/events.json`（支援卡 `8001..8003`、马娘 `5001..5007` 含切者、降干劲事件），不再使用旧版虚拟占位事件。
+  - 红点 Hint 严格分轨：`event_probs.hint_attr`（`16.7%`，对齐 `umaai-matsuri`）给属性 Hint（纯属性，不加虚构 PT）；技能 Hint 记入 `card.total_hints`（单卡上限 `5 * card_hint_skill_count`，缺省 60），经 `hint_efficiency = 0.92` 与小数结转 `hint_carry` 记入 `uma.total_hints`；两次继承（`turn = 29 / 53`）同步按 `inherit_hint_per_wave = 12.0` 写入白因子折扣 Hint，与技能池分母 `inherit_skill_count` 对齐。
+  - 随机事件统一走引擎 `data/events.json`（与 `umaai-matsuri` 同口径：支援卡连续 `8001..8003`、马娘 `5001..5007` + 大胃王 `5010`、掉干劲 `drop_motivation = 0.10` `-5` 体 / `-1` 干劲），非合宿训练后按 `extra_train = 0.15` 触发追加训练（加练）。
 
 ## 5. 五届运动会与终局奖励
 
@@ -82,10 +82,10 @@
   - 首次点击：阶段 `0→1`，速/智 `+5`（受事件加成）、羁绊 `+10`、干劲 `+1`（不加体力上限）。
   - 回合末解锁出行：阶段 `1` 每回合概率 `0.08`（羁绊 `< 60`）或 `0.15`（`>= 60`），解锁后阶段 `1→2`，体力上限 `+4`、回复 `20`、干劲 `+1`、羁绊 `+5`。
   - 5 段出行：每次全 15 项竞技等级 `+1`（封顶 100）；第 3 段双选项均干劲 `+1`、羁绊 `+7`；第 5 段 75% 大成功 / 25% 成功，均干劲 `+1` 并给 `機先の勝負 Lv1`（`total_hints += 1`）。
-  - 固定事件：`turn = 23`（体力上限 `+4`、回复 `10`、干劲 `+1`、速 `+10`、羁绊 `+7`、`末脚 Lv3`）；`turn = 77`（满 5 段速/智 `+30`、PT `+45`，未满速/智 `+25`、PT `+35`）。
+  - 固定事件：`turn = 24`（`Stage::Begin` C 新年：体力上限 `+4`、回复 `10`、干劲 `+1`、速 `+10`、羁绊 `+7`、`末脚 Lv3`）；`turn = 77`（满 5 段速/智 `+30`、PT `+45`，未满速/智 `+25`、PT `+35`）。
 
 ## 7. 搜索与蒸馏范式（目标生产配置）
 
-- **技能池估值**：`pt_favor_rate = 1.0`；`Game::score_parts` 通过 `data/cardSkillPool.json`（含 UAF `scenarioFixedSkills["7"]`）构造卡组级两段凹函数技能池先验（针对 UAF `3.5K–4.5K` 真实终局 PT 拟合：`knee_ratio = 0.33, k_hi = 1.77, k_lo = 1.28, tail_slope = 0.10`），在线模式结合真机 `skillHints` 实时修正。
-- **搜索**：`scheme = "race"` + `[search.apex] enabled = true`（`temperature = 1500.0, ref_score = 37000.0, min_ess_ratio = 0.15`）；峰值回合（合法动作数 `> coarse_threshold = 10`）先经蒸馏先验预剪（`coarse_prefilter = 16`）再走两阶段 CRN 粗筛（`coarse_n = 24, coarse_keep = 6`）并强制保送 `policy_argmax`；均值与标准差直接取 `UafTerminal` 原始终局分。
+- **技能池估值**：`pt_favor_rate = 1.0`；`Game::score_parts` 通过 `data/cardSkillPool.json`（含 UAF `scenarioFixedSkills["7"]`）构造卡组级两段凹函数技能池先验（针对 UAF `3.5K–4.5K` 真实终局 PT 拟合：`knee_ratio = 0.33, k_hi = 1.77, k_lo = 1.28, tail_slope = 0.10, inherit_hint_per_wave = 12.0`），在线模式结合真机 `skillHints` 实时修正。
+- **搜索**：`scheme = "race"` + `[search.apex] enabled = true`（`temperature = 1500.0, ref_score = 38500.0, min_ess_ratio = 0.15`）；峰值回合（合法动作数 `> coarse_threshold = 10`）先经蒸馏先验预剪（`coarse_prefilter = 16`）再走两阶段 CRN 粗筛（`coarse_n = 24, coarse_keep = 6`）并强制保送 `policy_argmax`；均值与标准差直接取 `UafTerminal` 原始终局分。
 - **蒸馏**：单头纯栈 `DistilledPolicy`（`27×21` v4 特征、32 隐单元、1,921 `f32`、`clamp(±1500)`，`data/distilled_apex.toml`），经 4 卡组两轮 APEX ExIt（Mean Head 暖启）+ `rl_sample` 纯高 $K$ PKPO（`K = 16`）训练落盘。

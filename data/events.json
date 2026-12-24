@@ -159,6 +159,35 @@
                     }
                 }]
             ]
+        },
+        {
+            "id": 5010,
+            "name": "大胃王",
+            "trigger": { "type": "Random", "max_time": 3 },
+            "player_select": true,
+            "choices": [
+                [{ "value": {
+                    "vital": 10,
+                    "status_pt": [ 0, 0, 0, 0, 0, 5 ]
+                } }],
+                [{
+                    "result": 1,
+                    "prob": 33,
+                    "value": {
+                        "vital": 30,
+                        "status_pt": [ 0, 0, 0, 0, 0, 10 ]
+                    },
+                    "add_flags": { "ill": 1 }
+                },
+                {
+                    "result": 1,
+                    "prob": 67,
+                    "value": {
+                        "vital": 30,
+                        "status_pt": [ 0, 0, 0, 0, 0, 10 ]
+                    }
+                }]
+            ]
         }
     ],
     "card_events": [
@@ -199,7 +228,7 @@
                     "hint_level": 6
                 }
             }]]
-        } 
+        }
     ],
     "friend_events": {
         "first": {

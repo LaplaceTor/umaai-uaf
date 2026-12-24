@@ -528,6 +528,7 @@ fn restore_does_not_zero_out_noncard_friendship_from_status_persons() -> Result<
 #[test]
 fn accompaniment_yayoi_reporter_and_noncard_ryoka_grant_real_bonus_and_friendship() -> Result<()> {
     let mut game = make_blank_game()?;
+    game.base.turn = 36; // 夏合宿不触发追加训练，精确校验陪同收益
     game.base.uma.vital = 100;
     game.base.uma.five_status = [200; 5];
     game.base.uma.skill_pt = 0;
@@ -596,7 +597,7 @@ fn hint_strictly_separates_skill_hints_from_real_pt() -> Result<()> {
     let mut saw_attr_hint = false;
     for seed in 1u64..=40 {
         let mut game = uaf_core::build_game(&cfg, data.clone())?;
-        game.base.turn = 10;
+        game.base.turn = 36; // 夏合宿不触发追加训练，精确隔离红点技能/属性分支
         game.stage = Stage::Train;
         game.base.uma.vital = 100;
         game.base.uma.skill_pt = 0;
@@ -658,5 +659,151 @@ fn game_score_parts_uses_concave_skill_eval_not_legacy_total_pt() -> Result<()> 
         parts.pt, legacy.pt,
         "UafGame::score_parts 不应退回旧版 Uma::total_pt 线性折算"
     );
+    Ok(())
+}
+
+#[test]
+fn unique_effect_type_16_applies_progressive_power_bonus() -> Result<()> {
+    let Some(engine_dir) = testing::static_data_dir() else {
+        return Ok(());
+    };
+    umaai_core::Data::init(&engine_dir)?;
+    let mut cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+    // 槽 0 放 301754 [力]目白高峰（uniqueEffectType = 16，最高 +3 力量 Bonus）
+    cfg.sim.cards = [301754, 301614, 301784, 301734, 301874, 301884].to_vec();
+    let data = Arc::new(UafData::load(testing::data_dir())?);
+    let mut game = uaf_core::build_game(&cfg, data)?;
+    game.base.uma.motivation = 3;
+    game.base.uma.five_status = [200; 5];
+    game.uaf.training_color = [
+        Color::Blue,
+        Color::Red,
+        Color::Yellow,
+        Color::Blue,
+        Color::Red,
+    ];
+    game.base.distribution = vec![vec![], vec![], vec![0], vec![], vec![]];
+
+    game.base.turn = 10;
+    let p_early = game.preview_training().train_value[2][2];
+    game.base.turn = 15;
+    let p_mid1 = game.preview_training().train_value[2][2];
+    game.base.turn = 20;
+    let p_mid2 = game.preview_training().train_value[2][2];
+    game.base.turn = 30;
+    let p_full = game.preview_training().train_value[2][2];
+
+    assert!(
+        p_early < p_mid1 && p_mid1 < p_mid2 && p_mid2 < p_full,
+        "301754 固有 16 应按回合渐进提升力量训练值: T10={p_early}, T15={p_mid1}, T20={p_mid2}, T30={p_full}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ryoka_newyear_fires_on_turn_24_and_inherit_grants_white_factor_hints() -> Result<()> {
+    let Some(engine_dir) = testing::static_data_dir() else {
+        return Ok(());
+    };
+    umaai_core::Data::init(&engine_dir)?;
+    let cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+    let data = Arc::new(UafData::load(testing::data_dir())?);
+
+    let mut game = uaf_core::build_game(&cfg, data)?;
+    game.base.uma.race_bonus = 0;
+    game.base.uma.five_status = [200; 5];
+    game.base.uma.skill_pt = 0;
+    // 生涯目标赛保持基础 (3, 45) 口径
+    let career_turn = (12..72)
+        .find(|&t| game.base.uma.is_race_turn(t))
+        .expect("默认马娘应有生涯目标赛");
+    game.base.turn = career_turn;
+    game.stage = Stage::End;
+    game.set_rule_master(career_turn as u64);
+    let mut rng = StdRng::seed_from_u64(career_turn as u64);
+    game.run_stage(&RandomTrainer, &mut rng)?;
+    assert_eq!(game.base.uma.skill_pt, 45);
+    assert_eq!(game.base.uma.five_status[0], 203);
+
+    // 凉花 C 新年应在 turn=24 Stage::Begin 触发（turn=23 End 不触发）
+    game.uaf.ryoka.stage = 2;
+    game.base.uma.max_vital = 100;
+    game.base.uma.total_hints = 10;
+    game.base.turn = 23;
+    game.stage = Stage::End;
+    game.set_rule_master(23);
+    game.run_stage(&RandomTrainer, &mut rng)?;
+    assert_eq!(game.base.uma.max_vital, 100, "turn=23 End 不应提前触发凉花 C 新年");
+
+    game.base.turn = 24;
+    game.stage = Stage::Begin;
+    game.set_rule_master(24);
+    game.run_stage(&RandomTrainer, &mut rng)?;
+    assert_eq!(game.base.uma.max_vital, 104, "turn=24 Begin 应触发凉花 C 新年");
+    assert!(game.base.uma.total_hints >= 13, "凉花 C 新年应给 3 级末脚 Hint");
+
+    // 继承回合 turn=29 应同步给白因子折扣 Hint
+    let hints_before_inherit = game.base.uma.total_hints;
+    let mut gained_any = false;
+    for s in 1u64..=10 {
+        let mut g = game.clone();
+        g.base.turn = 29;
+        g.stage = Stage::End;
+        g.set_rule_master(s);
+        let mut d = StdRng::seed_from_u64(s);
+        g.run_stage(&RandomTrainer, &mut d)?;
+        if g.base.uma.total_hints > hints_before_inherit {
+            gained_any = true;
+            break;
+        }
+    }
+    assert!(gained_any, "继承回合应写入白因子折扣 Hint");
+    Ok(())
+}
+
+#[test]
+fn extra_train_triggers_after_non_xiahesu_training() -> Result<()> {
+    let Some(engine_dir) = testing::static_data_dir() else {
+        return Ok(());
+    };
+    umaai_core::Data::init(&engine_dir)?;
+    let cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+    let data = Arc::new(UafData::load(testing::data_dir())?);
+
+    let mut saw_high_vital_extra = false;
+    let mut saw_low_vital_heal = false;
+    for seed in 1u64..=60 {
+        // 高体力（80）：加练选上项 (+5 主属性, -5 体力)
+        let mut g_hi = uaf_core::build_game(&cfg, data.clone())?;
+        g_hi.base.turn = 10;
+        g_hi.stage = Stage::Train;
+        g_hi.base.uma.vital = 80;
+        g_hi.base.uma.five_status = [200; 5];
+        g_hi.base.distribution = vec![vec![]; 5];
+        g_hi.uaf.training_color = [Color::Blue, Color::Red, Color::Yellow, Color::Red, Color::Yellow];
+        g_hi.set_rule_master(seed);
+        let expected_spd = 200 + g_hi.preview_training().train_value[0][0];
+        let mut d = StdRng::seed_from_u64(seed);
+        g_hi.apply_root_action(&Action::Train { train: 0, xiangtan: Xiangtan::None }, &mut d)?;
+        if g_hi.base.uma.five_status[0] == expected_spd + 5 {
+            saw_high_vital_extra = true;
+        }
+
+        // 低体力（65，训练后 50 < 55）：加练选下项 (+5 体力)
+        let mut g_lo = uaf_core::build_game(&cfg, data.clone())?;
+        g_lo.base.turn = 10;
+        g_lo.stage = Stage::Train;
+        g_lo.base.uma.vital = 65;
+        g_lo.base.distribution = vec![vec![]; 5];
+        g_lo.uaf.training_color = [Color::Blue, Color::Red, Color::Yellow, Color::Red, Color::Yellow];
+        g_lo.set_rule_master(seed);
+        let expected_vital = 65 + g_lo.preview_training().vital_change[0];
+        g_lo.apply_root_action(&Action::Train { train: 0, xiangtan: Xiangtan::None }, &mut d)?;
+        if g_lo.base.uma.vital == expected_vital + 5 {
+            saw_low_vital_heal = true;
+        }
+    }
+    assert!(saw_high_vital_extra, "高体力训练后应可触发上项加练 (+5 属性)");
+    assert!(saw_low_vital_heal, "低体力训练后应可触发下项加练 (+5 体力)");
     Ok(())
 }

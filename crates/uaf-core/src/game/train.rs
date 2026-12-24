@@ -11,7 +11,7 @@ use super::{Color, UafGame, UafState, Xiangtan};
 /// 1..=5 同色连击基础体力消耗表（3 连击与 4 连击同为 17，5 连击为 18）
 const LINK_VITAL_COST: [i32; 6] = [15, 15, 16, 17, 17, 18];
 /// 灵感效率折算系数（对齐 `umaai-matsuri`：`0.92`，抵消单技能满 Lv5 重复抽中损耗）
-const HINT_EFFICIENCY: f64 = 0.92;
+pub(crate) const HINT_EFFICIENCY: f64 = 0.92;
 
 /// 当回合与三色配置无关的训练预计算底座（每决策点计算 1 次，供全部相谈候选共用，零堆分配）
 #[derive(Debug, Clone, Copy)]
@@ -240,6 +240,32 @@ impl UafGame {
                     ganjing += eff.ganjing;
                     for (slot, &b) in bonuses[train].iter_mut().zip(&eff.bonus) {
                         *slot += b;
+                    }
+                    // 引擎未实现的 uniqueEffectType = 16（如 [力]目白高峰：按加速度技能数叠属性 Bonus）
+                    // 在剧本侧按 cardDB uniqueEffectParam 数据驱动渐进补算，不修改 umaai_next
+                    if card.data.unique_effect_type == 16 {
+                        let p = &card.data.unique_effect_param;
+                        if p.len() >= 5 {
+                            let cap = p[4].max(0);
+                            let stacks = if self.base.turn < 12 {
+                                0
+                            } else if self.base.turn < 18 {
+                                1
+                            } else if self.base.turn < 24 {
+                                2
+                            } else {
+                                cap
+                            }
+                            .min(cap);
+                            let gain = stacks * p[3].max(0);
+                            if gain > 0 {
+                                match p[2] {
+                                    3..=7 => bonuses[train][(p[2] - 3) as usize] += gain,
+                                    30 => bonuses[train][5] += gain,
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                     fail_rate_mul *= 1.0 - 0.01 * f64::from(eff.fail_rate_drop);
                     vital_cost_mul *= 1.0 - 0.01 * f64::from(eff.vital_cost_drop);
@@ -626,6 +652,35 @@ impl UafGame {
                 }
             }
             self.base.train_level_count[train] += 1;
+
+            // 非合宿训练成功后的「追加训练（加练）」系统事件（对齐 constants.json extra_train = 0.15）
+            if self.base.turn < 72
+                && !base.is_xiahesu
+                && let Some(ev_cache) = cached_event_data()
+                && ev_cache.extra_train > 0.0
+                && rng.random_bool(ev_cache.extra_train)
+            {
+                let has_fat = self.base.uma.flags.ill.contains(umaai_core::Ill::FAT);
+                let pre_xiahesu = matches!(self.base.turn, 34 | 35 | 58 | 59);
+                if has_fat || (self.base.uma.vital >= 55 && !pre_xiahesu) {
+                    // 上选项：主属性 +5、理事长羁绊 +5、体力 -5，且定点治愈变胖
+                    self.add_uaf_status(train, 5);
+                    self.add_vital(-5);
+                    if has_fat {
+                        self.base.uma.flags.ill.remove(umaai_core::Ill::FAT);
+                    }
+                    if let Some(yayoi_idx) = self
+                        .persons
+                        .iter()
+                        .position(|p| p.person_type == PersonType::Yayoi)
+                    {
+                        self.add_jiban(yayoi_idx, 5);
+                    }
+                } else {
+                    // 下选项：休整回体 +5
+                    self.add_vital(5);
+                }
+            }
         }
 
         // 训练动作后（无论成败）消耗所有生效中的三色 Buff 各 1 回合
