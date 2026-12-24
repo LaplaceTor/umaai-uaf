@@ -31,6 +31,7 @@ struct DistillCandSample {
     sample_n: usize,
     base_score: f64,
     target_ce: f64,
+    target_mean: f64,
     cand: [f32; DISTILLED_CAND_DIM],
 }
 
@@ -52,6 +53,7 @@ fn main() -> Result<()> {
     let mut seed: u64 = 20261223;
     let mut out_path = PathBuf::from("data/distill_samples.jsonl");
     let mut no_distilled = false;
+    let mut policy_path: Option<PathBuf> = None;
     let mut decks_spec: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
@@ -84,6 +86,11 @@ fn main() -> Result<()> {
             "--no-distilled" => {
                 no_distilled = true;
             }
+            "--policy" => {
+                policy_path = Some(PathBuf::from(
+                    args.next().ok_or_else(|| anyhow!("--policy 需要权重文件路径"))?,
+                ));
+            }
             "--decks" => {
                 decks_spec = Some(args.next().ok_or_else(|| anyhow!("--decks 需要预设列表或 all"))?);
             }
@@ -100,7 +107,12 @@ fn main() -> Result<()> {
         uaf_cfg.trainer.use_distilled = false;
     }
 
-    let rollout_trainer = UafTrainer::load_from_data_dir(uaf_cfg.clone(), DATA_ROOT)?;
+    let rollout_trainer = if let Some(ref p) = policy_path {
+        let policy = uaf_core::heads::distilled_head::DistilledPolicy::load_file(p)?;
+        UafTrainer::with_distilled(uaf_cfg.clone(), Some(policy))
+    } else {
+        UafTrainer::load_from_data_dir(uaf_cfg.clone(), DATA_ROOT)?
+    };
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -193,6 +205,7 @@ fn main() -> Result<()> {
                             sample_n,
                             base_score: base_scores[idx],
                             target_ce: out.candidate_ce[idx],
+                            target_mean: out.candidate_means[idx],
                             cand,
                         });
                     }

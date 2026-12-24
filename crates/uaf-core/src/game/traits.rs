@@ -5,11 +5,15 @@
 use anyhow::{Result, anyhow};
 use rand::Rng;
 use rand::rngs::StdRng;
+use rand::seq::IndexedRandom;
 use umaai_core::gamedata::EventData;
 use umasim::game::base::BasePerson;
-use umasim::game::{Game, StageId, SupportCard, Trainer, TrainingBasicTable, TrainingValueSource, Uma};
+use umasim::game::{
+    Game, PersonType, ScoreParts, StageId, SupportCard, Trainer, TrainingBasicTable,
+    TrainingValueSource, Uma, sample_bucket,
+};
 
-use super::{Action, Stage, UafGame, Xiangtan};
+use super::{Action, Stage, UafGame, UafState, Xiangtan};
 use crate::MAX_TURN;
 
 impl TrainingValueSource for UafGame {
@@ -93,16 +97,78 @@ impl Game for UafGame {
         Ok(actions)
     }
 
-    fn generate_events(&self, _rng: &mut impl Rng) -> Vec<EventData> {
+    fn generate_events(&self, rng: &mut impl Rng) -> Vec<EventData> {
         let Ok(data) = umaai_core::Data::get() else {
             return Vec::new();
         };
-        self.list_turn_events(&data.events.story_events)
+        // ① 引擎通用固定事件（开局、新年、继承）优先；命中时不抽随机事件
+        let fixed = self.list_turn_events(&data.events.story_events);
+        if !fixed.is_empty() {
+            return fixed;
+        }
+        // ② 合宿与引擎禁事件回合抑制随机事件
+        let turn = self.base.turn;
+        if turn >= 72 || UafState::is_xiahesu(turn) || data.consts.no_event_turns.contains(&turn) {
+            return Vec::new();
+        }
+        // ③ 对齐 umaai-matsuri 的随机事件分布（支援卡连续 / 马娘事件含通用切 / 掉心情）
+        let dist = data.consts.get_event_distribution();
+        let Ok(bucket) = sample_bucket(&dist, rng) else {
+            return Vec::new();
+        };
+        match bucket {
+            0 => {
+                let mut buf = [0usize; 8];
+                let mut len = 0usize;
+                for (idx, p) in self.persons.iter().enumerate() {
+                    if p.person_type == PersonType::Card && len < buf.len() {
+                        buf[len] = idx;
+                        len += 1;
+                    }
+                }
+                let Some(&pid) = buf[..len].choose(rng) else {
+                    return Vec::new();
+                };
+                self.base
+                    .generate_card_event(pid as i32, rng)
+                    .ok()
+                    .flatten()
+                    .into_iter()
+                    .collect()
+            }
+            1 => self
+                .base
+                .random_select_event(&data.events.uma_events, rng)
+                .into_iter()
+                .collect(),
+            2 => {
+                if turn >= 12 {
+                    data.system_event("drop_motivation")
+                        .ok()
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn apply_event(&mut self, event: &EventData, choice: usize, rng: &mut impl Rng) -> Result<()> {
         if let Some(result) = self.base.apply_base_event(event, choice, rng) {
             self.base.uma.update_flags(&result);
+            if result.value.friendship != 0
+                && let Some(pid) = self.base.event_person_target(event, &self.persons)
+            {
+                self.add_jiban(pid, result.value.friendship);
+            }
+            for stat in &mut self.base.uma.five_status {
+                if *stat > 1200 {
+                    *stat = (*stat / 2) * 2;
+                }
+            }
         }
         Ok(())
     }
@@ -153,6 +219,17 @@ impl Game for UafGame {
 
     fn deck(&self) -> &Vec<SupportCard> {
         &self.base.deck
+    }
+
+    /// 终局可归因评分分量（五维查表 + 已学技能分 + 动态技能池两段凹函数纯 PT 估值）
+    fn score_parts(&self) -> Result<ScoreParts> {
+        let mut parts = self.base.uma.score_parts()?;
+        let cfg = crate::config::SkillEvalConfig::default();
+        if cfg.enabled {
+            let (eff, ov) = crate::skill_eval::eval_game_skill_parts(self, &cfg);
+            parts.pt = (eff + ov).round() as i32;
+        }
+        Ok(parts)
     }
 }
 

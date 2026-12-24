@@ -55,6 +55,10 @@
 - **体力与失败率**：
   - 基础体力消耗表 `LINK_VITAL_COST = [15, 15, 16, 17, 17, 18]`（3/4 连同为 17，5 连 18）；`vital_cost_basic = max(0, LINK_VITAL_COST[color_num] - wiz_shining_vital_bonus)`，再乘体力消耗下降倍率（UAF 训练不回体力）。
   - 失败率二次公式：`x0 = 50.4`，`dif = max(0, x0 - vital)`，`f = clamp(0.025 * dif^2 + 1.25 * dif, 0, 99) * fail_rate_mul`，四舍五入后加 `failure_rate_bias` 并限幅 `[0, 100]`。
+- **PT 与 Hint 严格分离（对齐 `umaai-matsuri`）**：
+  - 训练陪跑：理事长与编成外非卡凉花按羁绊 `<40 / <60 / <80 / >=80` 给予 `+2 / +3 / +4 / +5` 真实 PT（羁绊 `+7`），记者给予同档主属性（羁绊 `+9`）。
+  - 红点 Hint 严格分轨：`event_probs.hint_attr`（25%）给属性 Hint（纯属性，不加虚构 PT）；75% 技能 Hint 记入 `card.total_hints`（单卡上限 `5 * card_hint_skill_count`，缺省 60），经 `hint_efficiency = 0.92` 与小数结转 `hint_carry` 记入 `uma.total_hints`。
+  - 随机事件统一走引擎 `data/events.json`（支援卡 `8001..8003`、马娘 `5001..5007` 含切者、降干劲事件），不再使用旧版虚拟占位事件。
 
 ## 5. 五届运动会与终局奖励
 
@@ -82,6 +86,6 @@
 
 ## 7. 搜索与蒸馏范式（目标生产配置）
 
-- **技能池估值**：通过 `data/cardSkillPool.json`（含 UAF `scenarioFixedSkills["7"]`）构造卡组级两段凹函数技能池先验，在线模式结合真机 `skillHints` 实时修正。
-- **搜索**：`scheme = "race"` + `[search.apex] enabled = true`；峰值回合（合法动作数 `> coarse_threshold`）走两阶段 CRN 粗筛并强制保送 argmax；均值与标准差直接取 `UafTerminal` 原始终局分。
-- **蒸馏**：单头纯栈 `DistilledPolicy`（`data/distilled_apex.toml`，0 堆分配、`clamp(±1500)`），两轮 APEX ExIt + 高 $K$ PKPO。
+- **技能池估值**：`pt_favor_rate = 1.0`；`Game::score_parts` 通过 `data/cardSkillPool.json`（含 UAF `scenarioFixedSkills["7"]`）构造卡组级两段凹函数技能池先验（针对 UAF `3.5K–4.5K` 真实终局 PT 拟合：`knee_ratio = 0.33, k_hi = 1.77, k_lo = 1.28, tail_slope = 0.10`），在线模式结合真机 `skillHints` 实时修正。
+- **搜索**：`scheme = "race"` + `[search.apex] enabled = true`（`temperature = 1500.0, ref_score = 37000.0, min_ess_ratio = 0.15`）；峰值回合（合法动作数 `> coarse_threshold`）走两阶段 CRN 粗筛并强制保送 argmax；均值与标准差直接取 `UafTerminal` 原始终局分。
+- **蒸馏**：单头纯栈 `DistilledPolicy`（`27×21` v4 特征、32 隐单元、1,921 `f32`、`clamp(±1500)`，`data/distilled_apex.toml`），经 4 卡组两轮 APEX ExIt（Mean Head 暖启）+ `rl_sample` 纯高 $K$ PKPO（`K = 16`）训练落盘。

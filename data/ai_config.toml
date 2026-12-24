@@ -78,8 +78,8 @@ expected_search_stdev = 2200.0
 # 是否按 rollout 序号保留有序原始分（仅教师数据采集用）
 record_ordered_rollouts = false
 
-# PT 偏好折算率（搜索排序口径；1.0 = 不偏 PT，2.0 = 既有定档）
-pt_favor_rate = 2.0
+# PT 偏好折算率（搜索排序口径；1.0 = 不偏 PT，与 umaai-matsuri 统一）
+pt_favor_rate = 1.0
 
 # ---------- record ----------
 

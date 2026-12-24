@@ -18,6 +18,7 @@ fn main() -> Result<()> {
     let mut temp: Option<f64> = None;
     let mut ref_score: Option<f64> = None;
     let mut no_distilled = false;
+    let mut policy_path: Option<std::path::PathBuf> = None;
     let mut decks_spec: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
@@ -63,6 +64,11 @@ fn main() -> Result<()> {
             "--no-distilled" => {
                 no_distilled = true;
             }
+            "--policy" => {
+                policy_path = Some(std::path::PathBuf::from(
+                    args.next().ok_or_else(|| anyhow!("--policy 需要权重文件路径"))?,
+                ));
+            }
             "--decks" => {
                 decks_spec = Some(args.next().ok_or_else(|| anyhow!("--decks 需要预设列表或 all"))?);
             }
@@ -85,7 +91,9 @@ fn main() -> Result<()> {
         uaf_cfg.search.apex.ref_score = r;
     }
 
-    let distilled = if uaf_cfg.trainer.use_distilled {
+    let distilled = if let Some(ref path) = policy_path {
+        Some(DistilledPolicy::load_file(path)?)
+    } else if uaf_cfg.trainer.use_distilled {
         DistilledPolicy::load_optional(DATA_ROOT)?
     } else {
         None
@@ -101,11 +109,12 @@ fn main() -> Result<()> {
             let (summary, _) =
                 run_batch_with_distilled(&deck_cfg, data.clone(), &uaf_cfg, distilled.clone(), games, seed)?;
             eprintln!(
-                "[bench:{}] games={} mean={:.1} raw_mean={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
+                "[bench:{}] games={} mean={:.1} pt={:.1} hint={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
                 preset.name,
                 summary.games,
                 summary.mean,
-                summary.raw_mean,
+                summary.pt_mean,
+                summary.hint_mean,
                 summary.stdev,
                 summary.p50,
                 summary.p90,
@@ -127,10 +136,11 @@ fn main() -> Result<()> {
     } else {
         let (summary, _) = run_batch_with_distilled(&cfg, data, &uaf_cfg, distilled, games, seed)?;
         eprintln!(
-            "[bench] games={} mean={:.1} raw_mean={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
+            "[bench] games={} mean={:.1} pt={:.1} hint={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
             summary.games,
             summary.mean,
-            summary.raw_mean,
+            summary.pt_mean,
+            summary.hint_mean,
             summary.stdev,
             summary.p50,
             summary.p90,

@@ -9,6 +9,8 @@ use super::{Color, UafGame, UafState, Xiangtan};
 
 /// 1..=5 同色连击基础体力消耗表（3 连击与 4 连击同为 17，5 连击为 18）
 const LINK_VITAL_COST: [i32; 6] = [15, 15, 16, 17, 17, 18];
+/// 灵感效率折算系数（对齐 `umaai-matsuri`：`0.92`，抵消单技能满 Lv5 重复抽中损耗）
+const HINT_EFFICIENCY: f64 = 0.92;
 
 /// 当回合 5 项训练的只读预览快照（供决策、估值、CLI 面板与结算共用）
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,6 +32,20 @@ pub struct TrainingPreview {
 }
 
 impl UafGame {
+    /// 理事长 / 记者 / 编成外凉花按当前羁绊档位给的陪同奖励数值（`<40/60/80/80+` 对应 `2/3/4/5`）
+    #[inline]
+    fn npc_friendship_bonus(friendship: i32) -> i32 {
+        if friendship < 40 {
+            2
+        } else if friendship < 60 {
+            3
+        } else if friendship < 80 {
+            4
+        } else {
+            5
+        }
+    }
+
     /// 按 1200 以上不减半偶数口径折算单次正向属性增量（PT `idx == 5` 保持原值）
     fn calculate_real_status_gain(&self, idx: usize, value: i32) -> i32 {
         if idx >= 5 || value <= 0 {
@@ -446,11 +462,26 @@ impl UafGame {
                             clicked_ryoka = true;
                         }
                     }
-                    PersonType::TeamCard
-                    | PersonType::OtherFriend
-                    | PersonType::Yayoi
-                    | PersonType::Reporter
-                    | PersonType::Npc => {
+                    PersonType::Yayoi => {
+                        let g = Self::npc_friendship_bonus(person.friendship);
+                        self.base.uma.skill_pt += g;
+                        self.add_jiban(idx, 7);
+                    }
+                    PersonType::Reporter => {
+                        let g = Self::npc_friendship_bonus(person.friendship);
+                        self.add_uaf_status(train, g);
+                        self.add_jiban(idx, 9);
+                    }
+                    PersonType::Npc => {
+                        if person.chara_id == RYOKA_CHARA_ID {
+                            let g = Self::npc_friendship_bonus(person.friendship);
+                            self.base.uma.skill_pt += g;
+                            self.add_jiban(idx, 7);
+                        } else {
+                            self.add_jiban(idx, 4);
+                        }
+                    }
+                    PersonType::TeamCard | PersonType::OtherFriend => {
                         self.add_jiban(idx, 4);
                     }
                 }
@@ -463,45 +494,63 @@ impl UafGame {
             if !hint_candidates.is_empty() {
                 let pick = hint_candidates[rng.random_range(0..hint_candidates.len())];
                 self.add_jiban(pick, 5);
-                // 黄 Buff 生效时从同一名参加卡独立抽 2 次，可出现「技能 Hint + 属性」混合结果
+                let attr_prob = umaai_core::Data::get()
+                    .and_then(|d| d.event_prob("hint_attr"))
+                    .unwrap_or(0.25)
+                    .clamp(0.0, 1.0);
+                // 黄 Buff 生效时从同一名参加卡独立抽 2 次，可出现「技能 Hint + 属性 Hint」混合结果
                 let draws = if self.uaf.buff_num[2] > 0 { 2 } else { 1 };
                 for _ in 0..draws {
-                    if rng.random_range(0..2) == 0 {
-                        // 技能 Hint（cardDB.hint_level 为额外加成，基础 1 级，封顶 5 级，乘词条 33 次数并受单卡上限约束）
-                        let (lv, count_bonus) = self.base.deck.get(pick).map_or((1, 0), |c| {
+                    let (lv, count_bonus, room, card_type) =
+                        self.base.deck.get(pick).map_or((1, 0, 60, train), |c| {
                             let eff = c.calc_threshold_effect(&self.base.deck);
+                            let max_per_card = self
+                                .data
+                                .skill_pool()
+                                .card_hint_skill_count(c.card_id)
+                                .filter(|&n| n > 0)
+                                .map_or_else(
+                                    || {
+                                        umaai_core::Data::get()
+                                            .map_or(60, |d| d.consts.max_hint_per_card)
+                                    },
+                                    |n| 5 * n,
+                                );
                             (
                                 (1 + c.card_value().hint_level).min(5),
                                 eff.hint_count_bonus.max(0),
+                                (max_per_card - c.total_hints).max(0),
+                                usize::try_from(c.card_type).unwrap_or(train).min(4),
                             )
                         });
-                        let max_per_card =
-                            umaai_core::Data::get().map_or(60, |d| d.consts.max_hint_per_card);
-                        let total_lv = lv * (1 + count_bonus);
-                        let gain = if let Some(card) = self.base.deck.get_mut(pick) {
-                            let room = (max_per_card - card.total_hints).max(0);
-                            let applied = total_lv.min(room);
-                            card.total_hints += applied;
-                            applied
-                        } else {
-                            total_lv
-                        };
-                        self.base.uma.total_hints += gain;
-                    } else {
-                        // 属性 Hint
-                        let hb = self
-                            .base
-                            .deck
-                            .get(pick)
-                            .map_or([0; 6], |c| c.card_value().hint_bonus);
-                        if hb.iter().all(|&v| v == 0) {
-                            self.add_uaf_status(train, 6);
-                            self.base.uma.skill_pt += 5;
-                        } else {
-                            for (i, &v) in hb.iter().enumerate().take(5) {
+                    if rng.random_bool(attr_prob) || room == 0 {
+                        // 真实属性 Hint：查 constants.json 的 hint_event_value[card_type]（纯属性，不混入虚拟 PT）
+                        let hv = umaai_core::Data::get()
+                            .ok()
+                            .and_then(|d| d.consts.hint_event_value.get(card_type).copied())
+                            .unwrap_or([0; 6]);
+                        for (i, &v) in hv.iter().enumerate().take(5) {
+                            if v != 0 {
                                 self.add_uaf_status(i, v);
                             }
-                            self.base.uma.skill_pt += hb[5];
+                        }
+                        if hv[5] != 0 {
+                            self.base.uma.skill_pt += hv[5];
+                        }
+                    } else {
+                        // 技能 Hint：只计入 total_hints（与真实 skill_pt 严格分离）
+                        // 对齐 umaai-matsuri：单卡桶按名义等级累计，总账按 hint_efficiency=0.92 确定性进位折算
+                        let total_lv = lv * (1 + count_bonus);
+                        let applied_nominal = total_lv.min(room);
+                        if applied_nominal > 0 {
+                            if let Some(card) = self.base.deck.get_mut(pick) {
+                                card.total_hints += applied_nominal;
+                            }
+                            let scaled = f64::from(applied_nominal) * HINT_EFFICIENCY
+                                + f64::from(self.uaf.hint_carry);
+                            let eff = scaled.floor().max(0.0) as i32;
+                            self.uaf.hint_carry = (scaled - f64::from(eff)) as f32;
+                            self.base.uma.total_hints += eff;
                         }
                     }
                 }

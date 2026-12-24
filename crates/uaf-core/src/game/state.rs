@@ -151,6 +151,8 @@ pub struct UafState {
     pub skill_pool_prior: Option<DeckPoolPrior>,
     /// 在线帧实测技能池快照（还原时由 `skillHints` 算一次，rollout 零分配拷贝）
     pub online_skill_snapshot: Option<OnlineSkillSnapshot>,
+    /// 灵感效率折算的小数进位余量（`hint_efficiency = 0.92`，不消耗随机流）
+    pub hint_carry: f32,
 }
 
 impl Default for UafState {
@@ -168,6 +170,7 @@ impl Default for UafState {
             locked_training: None,
             skill_pool_prior: None,
             online_skill_snapshot: None,
+            hint_carry: 0.0,
         }
     }
 }

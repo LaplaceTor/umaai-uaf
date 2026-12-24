@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use uaf_core::{UafConfig, UafData, UafGame, UafTrainer};
 use umaai::protocol::{BaseParams, DecisionEnvelope, final_payload, parse_base_status, parse_final_score};
 use umasim::game::{Game, Trainer};
-use umasim::luck::{DecisionInput, DecisionSurface, LuckTracker, P90Config};
+use umasim::luck::{ActualChoiceInput, DecisionInput, DecisionSurface, LuckTracker, P90Config};
 
 /// 信封里的剧本键
 pub const SCENARIO_KEY: &str = "uaf";
@@ -132,6 +132,12 @@ impl OnlineSession {
             hard_quit_triggered: false,
         };
         let snapshot = self.luck.observe_decision(input).ok().map(|snap| {
+            let _ = self.luck.record_actual(ActualChoiceInput {
+                hand_official_score: hand_score,
+                best_official_score: best_score,
+                actual_official_score: best_score,
+                unbiased_actual_official_score: None,
+            });
             json!({
                 "p90_prob": snap.p90_prob,
                 "luck_z": snap.luck_z,

@@ -421,13 +421,13 @@ impl Default for SkillEvalConfig {
             pool_skill_count: 75.0,
             pool_base_cost: 12500.0,
             inherit_skill_count: 15.0,
-            post_inherit_fixed_tail: 5.0,
-            fallback_card_dedup_ratio: 0.72,
-            fallback_base_cost: 180.0,
-            knee_ratio: 0.78,
-            k_hi: 2.15,
-            k_lo: 1.45,
-            tail_slope: 0.35,
+            post_inherit_fixed_tail: 7.0,
+            fallback_card_dedup_ratio: 0.85,
+            fallback_base_cost: 165.0,
+            knee_ratio: 0.33,
+            k_hi: 1.77,
+            k_lo: 1.28,
+            tail_slope: 0.10,
             pt_favor_rate: 1.0,
         }
     }
@@ -436,17 +436,17 @@ impl Default for SkillEvalConfig {
 impl Default for ValueWeightsConfig {
     fn default() -> Self {
         Self {
-            status_scale: 0.25,
-            pt_scale: 0.9,
-            level_scale: 0.65,
-            competition_urgency_scale: 0.7,
+            status_scale: 0.32,
+            pt_scale: 0.50,
+            level_scale: 1.00,
+            competition_urgency_scale: 0.44,
             buff_tier_scale: 0.35,
-            social_scale: 1.3,
-            hint_scale: 0.6,
-            vital_cost_scale: 1.2,
-            fail_penalty_scale: 1.0,
-            xiangtan_cost_scale: 1.7,
-            ryoka_outgoing_scale: 0.4,
+            social_scale: 1.04,
+            hint_scale: 1.00,
+            vital_cost_scale: 1.20,
+            fail_penalty_scale: 1.92,
+            xiangtan_cost_scale: 1.70,
+            ryoka_outgoing_scale: 0.20,
         }
     }
 }
@@ -464,8 +464,8 @@ impl Default for UafConfig {
                 unbiased_eval_n: 0,
                 apex: ApexConfig {
                     enabled: true,
-                    temperature: 1800.0,
-                    ref_score: 42000.0,
+                    temperature: 1500.0,
+                    ref_score: 37000.0,
                     min_ess_ratio: 0.15,
                 },
             },

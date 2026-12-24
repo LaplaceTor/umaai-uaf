@@ -524,3 +524,139 @@ fn restore_does_not_zero_out_noncard_friendship_from_status_persons() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn accompaniment_yayoi_reporter_and_noncard_ryoka_grant_real_bonus_and_friendship() -> Result<()> {
+    let mut game = make_blank_game()?;
+    game.base.uma.vital = 100;
+    game.base.uma.five_status = [200; 5];
+    game.base.uma.skill_pt = 0;
+    game.persons = vec![
+        BasePerson {
+            person_index: 0,
+            person_type: PersonType::Yayoi,
+            train_type: -1,
+            chara_id: 9001,
+            friendship: 60, // 60..80 档 → +4 PT, 羁绊 +7
+            is_hint: false,
+            card_id: None,
+        },
+        BasePerson {
+            person_index: 1,
+            person_type: PersonType::Reporter,
+            train_type: -1,
+            chara_id: 9002,
+            friendship: 80, // >=80 档 → +5 属性, 羁绊 +9
+            is_hint: false,
+            card_id: None,
+        },
+        BasePerson {
+            person_index: 2,
+            person_type: PersonType::Npc,
+            train_type: -1,
+            chara_id: 9044, // 编成外凉花，<40 档 → +2 PT, 羁绊 +7
+            friendship: 20,
+            is_hint: false,
+            card_id: None,
+        },
+    ];
+    game.base.distribution = vec![vec![0, 1, 2], vec![], vec![], vec![], vec![]];
+    let preview = game.preview_training();
+    let expected_spd = 200 + preview.train_value[0][0] + 5;
+    let expected_pt = preview.train_value[0][5] + 4 + 2;
+
+    let mut decision = StdRng::seed_from_u64(42);
+    game.apply_root_action(
+        &Action::Train {
+            train: 0,
+            xiangtan: Xiangtan::None,
+        },
+        &mut decision,
+    )?;
+
+    assert_eq!(game.base.uma.five_status[0], expected_spd, "记者陪同应加对应训练属性");
+    assert_eq!(game.base.uma.skill_pt, expected_pt, "理事长与编成外凉花陪同应加真实 PT");
+    assert_eq!(game.persons[0].friendship, 67);
+    assert_eq!(game.persons[1].friendship, 89);
+    assert_eq!(game.persons[2].friendship, 27);
+    Ok(())
+}
+
+#[test]
+fn hint_strictly_separates_skill_hints_from_real_pt() -> Result<()> {
+    let Some(engine_dir) = testing::static_data_dir() else {
+        return Ok(());
+    };
+    umaai_core::Data::init(&engine_dir)?;
+    let cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+    let data = Arc::new(UafData::load(testing::data_dir())?);
+
+    // 多次独立种子触发红点：无论抽中技能 Hint 还是属性 Hint，都不允许从旧 card.hintBonus[5] 混入虚拟 PT
+    let mut saw_skill_hint = false;
+    let mut saw_attr_hint = false;
+    for seed in 1u64..=40 {
+        let mut game = uaf_core::build_game(&cfg, data.clone())?;
+        game.base.turn = 10;
+        game.stage = Stage::Train;
+        game.base.uma.vital = 100;
+        game.base.uma.skill_pt = 0;
+        game.base.uma.total_hints = 0;
+        game.base.uma.five_status = [200; 5];
+        game.uaf.training_color = [Color::Blue, Color::Red, Color::Yellow, Color::Red, Color::Yellow];
+        game.persons[0].is_hint = true;
+        game.base.distribution = vec![vec![0], vec![], vec![], vec![], vec![]];
+        game.set_rule_master(seed);
+        let preview = game.preview_training();
+        let mut decision = StdRng::seed_from_u64(seed);
+        game.apply_root_action(
+            &Action::Train {
+                train: 0,
+                xiangtan: Xiangtan::None,
+            },
+            &mut decision,
+        )?;
+        assert_eq!(
+            game.base.uma.skill_pt, preview.train_value[0][5],
+            "seed={seed}: Hint 不得将旧版 card.hintBonus[5] 虚拟 PT 混入真实 skill_pt"
+        );
+        if game.base.uma.total_hints > 0 {
+            saw_skill_hint = true;
+        } else if game.base.uma.five_status[0] > 200 + preview.train_value[0][0] {
+            saw_attr_hint = true;
+        }
+    }
+    assert!(saw_skill_hint && saw_attr_hint, "40 局内应同时覆盖技能 Hint 与真实属性 Hint 分支");
+    Ok(())
+}
+
+#[test]
+fn game_score_parts_uses_concave_skill_eval_not_legacy_total_pt() -> Result<()> {
+    let Some(engine_dir) = testing::static_data_dir() else {
+        return Ok(());
+    };
+    umaai_core::Data::init(&engine_dir)?;
+    let cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+    let data = Arc::new(UafData::load(testing::data_dir())?);
+    let mut game = uaf_core::build_game(&cfg, data)?;
+    game.base.uma.five_status = [1200; 5];
+    game.base.uma.skill_pt = 4000;
+    game.base.uma.total_hints = 120;
+
+    let parts = game.score_parts()?;
+    let terminal = uaf_core::skill_eval::terminal_score(
+        &game,
+        &uaf_core::config::SkillEvalConfig::default(),
+    )?;
+    assert!(
+        (f64::from(parts.total()) - terminal).abs() <= 1.0,
+        "Game::score_parts 应与 skill_eval::terminal_score 一致（parts={}, terminal={}）",
+        parts.total(),
+        terminal
+    );
+    let legacy = game.uma().score_parts()?;
+    assert_ne!(
+        parts.pt, legacy.pt,
+        "UafGame::score_parts 不应退回旧版 Uma::total_pt 线性折算"
+    );
+    Ok(())
+}

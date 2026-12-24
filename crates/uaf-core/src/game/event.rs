@@ -6,11 +6,6 @@ use umasim::game::PersonType;
 
 use super::{RyokaKind, UafGame};
 
-/// 模拟支援卡随机事件的基础属性/PT 强度（对齐旧 `UmaAi/Game.cpp`）
-const SUPPORT_EVENT_STRENGTH: i32 = 20;
-/// 模拟支援卡随机事件每回合触发概率（对齐 `GameConstants::EventProb`）
-const SUPPORT_EVENT_PROB: f64 = 0.25;
-
 impl UafGame {
     /// 点击凉花支援卡后的事件结算（对齐 `Game.cpp:772-799`）
     pub(crate) fn handle_ryoka_click(&mut self, rng: &mut impl Rng) {
@@ -336,7 +331,7 @@ impl UafGame {
         Ok(())
     }
 
-    /// 回合末随机事件（凉花解锁、支援卡/育成马随机事件，对齐 `Game.cpp:1494-1586`）
+    /// 回合末随机事件（凉花出行解锁与熬夜负面事件；支援卡/马娘随机事件已归入 `Stage::Begin` 的 `data/events.json` 管线）
     pub(crate) fn check_random_events(&mut self, rng: &mut impl Rng) {
         if self.base.turn >= 72 {
             return;
@@ -356,45 +351,6 @@ impl UafGame {
             if rng.random_bool(prob.clamp(0.0, 1.0)) {
                 self.handle_ryoka_unlock();
             }
-        }
-
-        // 支援卡随机事件
-        if !self.base.deck.is_empty() && rng.random_bool(SUPPORT_EVENT_PROB) {
-            let card = rng.random_range(0..self.base.deck.len());
-            self.add_jiban(card, 5);
-            let stat = rng.random_range(0..5);
-            self.add_uaf_status(stat, SUPPORT_EVENT_STRENGTH);
-            self.base.uma.skill_pt += SUPPORT_EVENT_STRENGTH;
-
-            let mot_prob = (0.4 * (1.0 - f64::from(self.base.turn) / 78.0)).clamp(0.0, 1.0);
-            if rng.random_bool(mot_prob) {
-                self.base.uma.add_motivation(1);
-            }
-            if rng.random_bool(0.5) {
-                self.add_vital(10);
-            } else if rng.random_bool(0.03) {
-                self.add_vital(-10);
-            }
-            if rng.random_bool(0.03) {
-                self.base.uma.flags.positive_thinking_count += 1;
-            }
-        }
-
-        // 育成马随机事件
-        if rng.random_bool(0.10) {
-            self.add_all_uaf_status(3);
-        }
-        if rng.random_bool(0.10) {
-            self.add_vital(5);
-        }
-        if rng.random_bool(0.02) {
-            self.add_vital(10);
-        }
-        if rng.random_bool(0.02) {
-            self.base.uma.add_motivation(1);
-        }
-        if rng.random_bool(0.04) {
-            self.base.uma.add_motivation(-1);
         }
 
         // 异常状态：夜ふかし気味（每回合 25% 概率触发熬夜负面事件：-10 体力、-1 干劲）
