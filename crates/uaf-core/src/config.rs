@@ -436,17 +436,17 @@ impl Default for SkillEvalConfig {
 impl Default for ValueWeightsConfig {
     fn default() -> Self {
         Self {
-            status_scale: 1.0,
-            pt_scale: 1.2,
-            level_scale: 1.0,
-            competition_urgency_scale: 1.0,
-            buff_tier_scale: 1.0,
-            social_scale: 1.0,
-            hint_scale: 1.0,
+            status_scale: 0.25,
+            pt_scale: 0.9,
+            level_scale: 0.65,
+            competition_urgency_scale: 0.7,
+            buff_tier_scale: 0.35,
+            social_scale: 1.3,
+            hint_scale: 0.6,
             vital_cost_scale: 1.2,
             fail_penalty_scale: 1.0,
-            xiangtan_cost_scale: 1.0,
-            ryoka_outgoing_scale: 1.0,
+            xiangtan_cost_scale: 1.7,
+            ryoka_outgoing_scale: 0.4,
         }
     }
 }
@@ -464,8 +464,8 @@ impl Default for UafConfig {
                 unbiased_eval_n: 0,
                 apex: ApexConfig {
                     enabled: true,
-                    temperature: 2500.0,
-                    ref_score: 40000.0,
+                    temperature: 1800.0,
+                    ref_score: 42000.0,
                     min_ess_ratio: 0.15,
                 },
             },

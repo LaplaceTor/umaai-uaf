@@ -1,6 +1,7 @@
 //! UAF 局面与动作启发式估值层（手写训练员与 Rollout 策略共用，零堆分配，支持动态权重与技能池凹函数）
 
 use umaai_core::gamedata::EventChoice;
+use umaai_core::score::status_point;
 use umasim::game::{Game, PersonType};
 
 use crate::config::{SkillEvalConfig, UafConfig, ValueWeightsConfig};
@@ -35,20 +36,26 @@ pub fn turns_until_xiangtan_reset(game: &UafGame) -> i32 {
     (77 - turn).max(0)
 }
 
-/// 单个属性的边际价值系数（考虑距上限余量与 1200+ 曲线抬升）
+/// 单个属性的边际价值系数（基于引擎 `status_point` 真实增量斜率，含低段托底与上限衰减）
+///
+/// `cur` 与 `limit` 均采用未减半原始坐标：1200 前斜率陡升至 ~6.8，过 1200 折半回落至 ~4.0，
+/// 1600–2200 再次爬升至 ~5.0–7.5。对低段属性以 `3.0` 托底（约对应 600 属性斜率），
+/// 避免前期因局部斜率低而忽视基础训练；跨度取 `20` 点（近上限时回退末段 `20` 点）消除 1200+ 奇偶阶梯抖动。
 #[must_use]
 pub fn marginal_status_weight(turn: i32, cur: i32, limit: i32) -> f64 {
+    let cur = cur.max(0);
     let headroom = (limit - cur).max(0);
     if headroom == 0 {
         return 0.05;
     }
-    let base = if cur >= 1200 {
-        3.2
-    } else if cur >= 900 {
-        2.4
+    let (lo, hi) = if headroom >= 20 {
+        (cur, cur + 20)
     } else {
-        1.8
+        ((limit - 20).max(0), limit.max(1))
     };
+    let span = (hi - lo).max(1);
+    let local_slope = f64::from(status_point(hi) - status_point(lo)) / f64::from(span);
+    let base = local_slope.max(3.0);
     let cap_factor = if headroom < 30 {
         f64::from(headroom) / 30.0
     } else {
@@ -57,6 +64,16 @@ pub fn marginal_status_weight(turn: i32, cur: i32, limit: i32) -> f64 {
     // 后期属性直接兑现终局分，略高于前期
     let turn_factor = 0.85 + 0.30 * (f64::from(turn.clamp(0, 77)) / 77.0);
     base * cap_factor * turn_factor
+}
+
+/// 当前五维属性边际价值的算术均值（供随机属性事件/外出/比赛估值统一量纲）
+#[must_use]
+fn avg_marginal_status_weight(turn: i32, status: &[i32; 5], limit: &[i32; 5]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..5 {
+        sum += marginal_status_weight(turn, status[i], limit[i]);
+    }
+    sum / 5.0
 }
 
 /// 体力边际价值（低体力段抬升，夏合宿前夕加权保体力）
@@ -378,9 +395,14 @@ pub fn evaluate_non_train_action_with_config(
                     0.0
                 };
                 let hint_bonus = f64::from(hint_lv) * 35.0 * weights.hint_scale;
+                let stat_w = if stage == 2 && base_vital == 0 {
+                    marginal_status_weight(turn, uma.five_status[0], uma.five_status_limit[0])
+                } else {
+                    avg_marginal_status_weight(turn, &uma.five_status, &uma.five_status_limit)
+                };
                 vital_gain_value(vital_g)
                     + mot_value(mot)
-                    + f64::from(stat_g) * 2.2 * weights.status_scale
+                    + f64::from(stat_g) * stat_w * weights.status_scale
                     + hint_bonus
                     + all_15_lv_bonus
                     + charge_bonus
@@ -403,7 +425,8 @@ pub fn evaluate_non_train_action_with_config(
             let vital_cost = 15.0
                 * marginal_vital_value(turn, (uma.vital - 8).max(0), uma.max_vital)
                 * weights.vital_cost_scale;
-            stat_total * 1.9 * weights.status_scale + pt * pt_w + mot_value(1) * 0.1 - vital_cost
+            let stat_w = avg_marginal_status_weight(turn, &uma.five_status, &uma.five_status_limit);
+            stat_total * stat_w * weights.status_scale + pt * pt_w + mot_value(1) * 0.1 - vital_cost
                 + charge_bonus
                 - 45.0
         }
@@ -678,5 +701,25 @@ mod tests {
             &cfg.skill_eval,
         );
         assert!(score > 300.0, "生病时治病估值应显著为正: {score}");
+    }
+
+    #[test]
+    fn marginal_status_weight_follows_real_1200_halving_curve() {
+        let w_low = marginal_status_weight(40, 200, 2200);
+        let w_pre1200 = marginal_status_weight(40, 1150, 2200);
+        let w_post1200 = marginal_status_weight(40, 1220, 2200);
+        let w_high = marginal_status_weight(40, 2000, 2200);
+        let w_capped = marginal_status_weight(40, 2200, 2200);
+
+        assert!(w_pre1200 > w_low, "1150 冲线斜率应高于低段托底");
+        assert!(
+            w_pre1200 > w_post1200,
+            "1200 折半后刚过线斜率({w_post1200:.2})应低于 1200 前陡坡({w_pre1200:.2})"
+        );
+        assert!(
+            w_high > w_post1200,
+            "2000 高段斜率({w_high:.2})应高于 1220 刚过线斜率({w_post1200:.2})"
+        );
+        assert!((w_capped - 0.05).abs() < 1e-9, "满上限应衰减为极小值");
     }
 }
