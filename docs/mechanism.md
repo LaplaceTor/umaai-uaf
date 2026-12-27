@@ -9,7 +9,7 @@
 - **夏合宿**：`turn ∈ 36..=39` 与 `turn ∈ 60..=63`（训练设施强制 Lv5，即下标 4；连击副属性按 Lv5 取 3；禁止出行与治病，休息固定体力 +40、干劲 +1）。
 - **初始五维上限（1200 以上不减半坐标，与 `umaai-next` 一致）**：`[2200, 1800, 1800, 1800, 1400]`（游戏内显示 `1700 / 1500 / 1500 / 1500 / 1300`）。正向属性增量直接累加并在 > 1200 时向下偶数对齐；负向扣减在 > 1200 时按不折半（2 倍坐标）扣减。
 - **相谈次数**：开局 `3` 次；在 `turn = 11`（出道战）及每次运动会（`turn = 23 / 35 / 47 / 59 / 71`）结算时重置为 `3` 次。
-- **比赛与新年**：生涯目标赛与 URA 赛扣 15 体力并记入 `last_turn_not_train`（生涯目标赛基础 `(3, 45)` 吃 `race_bonus`）；自选赛按赛程表 `race_grades` 校验可赛性与 G1/G2-3/OP 奖励；经典年/古马年新年事件统一由 `turn = 24 / 48` 的 `Stage::Begin`（`events.json` `4009 / 4010`）结算，避免双算。
+- **比赛与新年**：生涯目标赛与 URA 赛**不扣体力**并记入 `last_turn_not_train`（生涯目标赛基础 `(3, 45)` 吃 `race_bonus`，URA 1/2/3 基础 `(10, 40)/(10, 60)/(10, 80)`）；自选赛按赛程表 `race_grades` 校验可赛性与 G1/G2-3/OP 奖励且固定扣 15 体力；经典年/古马年新年事件统一由 `turn = 24 / 48` 的 `Stage::Begin`（`events.json` `4009 / 4010`）结算，避免双算。
 
 ## 2. 动作空间与合法性（54 动作）
 
@@ -87,5 +87,8 @@
 ## 7. 搜索与蒸馏范式（目标生产配置）
 
 - **技能池估值**：`pt_favor_rate = 1.0`；`Game::score_parts` 通过 `data/cardSkillPool.json`（含 UAF `scenarioFixedSkills["7"]`）构造卡组级两段凹函数技能池先验（针对 UAF `3.5K–4.5K` 真实终局 PT 拟合：`knee_ratio = 0.33, k_hi = 1.77, k_lo = 1.28, tail_slope = 0.10, inherit_hint_per_wave = 12.0`），在线模式结合真机 `skillHints` 实时修正。
-- **搜索**：`scheme = "race"` + `[search.apex] enabled = true`（`temperature = 1500.0, ref_score = 38500.0, min_ess_ratio = 0.15`）；峰值回合（合法动作数 `> coarse_threshold = 10`）先经蒸馏先验预剪（`coarse_prefilter = 16`）再走两阶段 CRN 粗筛（`coarse_n = 24, coarse_keep = 6`）并强制保送 `policy_argmax`；均值与标准差直接取 `UafTerminal` 原始终局分。
-- **蒸馏**：单头纯栈 `DistilledPolicy`（`27×21` v4 特征、32 隐单元、1,921 `f32`、`clamp(±1500)`，`data/distilled_apex.toml`），经 4 卡组两轮 APEX ExIt（Mean Head 暖启）+ `rl_sample` 纯高 $K$ PKPO（`K = 16`）训练落盘。
+- **搜索（双模式切换 + 事件搜索）**：`scheme = "race"`，通过 `[search] mode = "mean" | "apex" | "darc"` 显式互斥切换（生产默认 `mode = "darc"`，并保留 `mode = "apex"` `temperature = 3500.0, ref_score = 40500.0` 双模式无缝切换）；D-ARC 复用引擎 `IF-Paired J-Race + LuckTracker`，UAF 专属 `RiskGate` 在距运动会 `<= 4` 回合且存在未达胜线缺口时自动压零 λ；峰值回合（合法动作数 `> coarse_threshold = 10`）先经蒸馏先验预剪（`coarse_prefilter = 24`）再走原始终局分均值 CRN 粗筛（`coarse_n = 32, coarse_keep = 10`，强制保送 `policy_argmax`）；多选玩家事件（`[search] event = true`，含新年/马娘二选一/大胃王）走 `FlatSearch` 搜索（离线 `SearchTrainer` + 在线 `uaf-ai` `source == "event" + storyId` 路由）。
+- **底层估值与分卡组权重**：`value.rs` 补齐预扣终局固定收益的连续软控溢顶积分与训练消耗三色 Buff 机会成本扣分，并按 5 维配卡构成 `comp = [速, 耐, 力, 根, 智]` 自动匹配 `uaf_config.toml` `[decks.<name>]`（`default / 21101 / 21011 / 21110 / 20111`）独立权重覆盖。
+- **双蒸馏头自动路由**：单头纯栈 `DistilledPolicy`（`27×21` v4 特征、32 隐单元、1,921 `f32`、`clamp(±1500)`），经两轮 4 卡组 ExIt（96 局、6,528 决策点拟合 Gen-2 均值头热启）+ 9 组 PKPO 超参网格择优落盘双头，由 `DistilledPolicy::load_for_mode` 按 `search.mode` 自动加载：
+  - `data/distilled_darc.toml`（`mode = "darc" | "mean"`：`K=1, beta_kl=0.005, iter=16/20`）；
+  - `data/distilled_apex.toml`（`mode = "apex"`：`K=16, beta_kl=0.015, iter=20/20`）。

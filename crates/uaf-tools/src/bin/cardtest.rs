@@ -92,13 +92,21 @@ fn main() -> Result<()> {
         uaf_cfg.trainer.use_distilled = false;
     }
     let distilled = if uaf_cfg.trainer.use_distilled {
-        DistilledPolicy::load_optional(DATA_ROOT)?
+        DistilledPolicy::load_for_mode(DATA_ROOT, uaf_cfg.search.mode)?
     } else {
         None
     };
 
-    let (sum_a, rec_a) = run_batch_with_distilled(&cfg_a, data.clone(), &uaf_cfg, distilled.clone(), games, seed)?;
-    let (sum_b, rec_b) = run_batch_with_distilled(&cfg_b, data, &uaf_cfg, distilled.clone(), games, seed)?;
+    let (sum_a, rec_a) = run_batch_with_distilled(
+        &cfg_a,
+        data.clone(),
+        &uaf_cfg,
+        distilled.clone(),
+        games,
+        seed,
+    )?;
+    let (sum_b, rec_b) =
+        run_batch_with_distilled(&cfg_b, data, &uaf_cfg, distilled.clone(), games, seed)?;
     let diff = compare_paired(&rec_a, &rec_b, &uaf_cfg)?;
 
     println!(

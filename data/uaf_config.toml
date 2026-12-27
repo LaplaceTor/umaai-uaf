@@ -5,23 +5,39 @@ use_distilled = true
 
 [search]
 scheme = "race"
+# 搜索风险目标模式（天然互斥）：mean（纯均值锚点）/ apex（指数效用）/ darc（引擎 IF-Paired J-Race + LuckTracker）
+mode = "darc"
+# 是否对多选项玩家事件（新年、马娘二选一、大胃王等）启用搜索
+event = true
 search_n = 8192
-# 峰值回合合法动作超过该阈值时，先做低预算 CRN 粗筛并保送 argmax
+# 峰值回合合法动作超过该阈值时，先做低预算 CRN 均值粗筛并保送 policy_argmax
 coarse_threshold = 10
 # 粗筛前按策略分（手写 + 蒸馏）预剪上限（仅在蒸馏头启用时生效；0 = 关闭；必保送 policy_argmax）
-coarse_prefilter = 16
-coarse_n = 24
-coarse_keep = 6
+coarse_prefilter = 24
+coarse_n = 32
+coarse_keep = 10
 # 中选动作独立无偏重评样本数（0 = 关闭；>0 时用独立种子对中选动作重跑以消除 selection bias）
 unbiased_eval_n = 0
 
 [search.apex]
-enabled = true
-# 按 4 套当期 UAF 卡组 + 机制对齐后 search_n=1024 实测终局分分布标定
-temperature = 1500.0
-ref_score = 38500.0
+# 按 4 套当期 UAF 卡组 + 新版 PKPO 蒸馏头（T/σ ≈ 2.3）标定（mode = "apex" 时生效）
+temperature = 3500.0
+ref_score = 40500.0
 # Kish 有效样本比例（ESS / N）低于该阈值时触发退化告警
 min_ess_ratio = 0.15
+
+[search.darc]
+# 引擎 D-ARC 阶段 1 风险控制超参（mode = "darc" 时生效，零惩罚 mu=0 走 IF-Paired J-Race）
+alpha = 0.15
+lambda_max = 0.35
+k = 2.5
+z0 = 0.75
+z_cut = 0.20
+lambda_eps = 0.02
+delta_ratio = 0.15
+delta_floor = 150.0
+mu = 0.0
+min_turn = 12
 
 [skill_eval]
 enabled = true
@@ -52,3 +68,47 @@ vital_cost_scale = 1.20
 fail_penalty_scale = 1.92
 xiangtan_cost_scale = 1.70
 ryoka_outgoing_scale = 0.20
+
+# ---------- 按 5 维配卡构成匹配的卡组权重覆盖（[速, 耐, 力, 根, 智]，不含友人卡） ----------
+
+[decks.default]
+comp = [0, 0, 0, 0, 0]
+[decks.default.value]
+status_scale = 0.40
+pt_scale = 0.85
+
+[decks.21101]
+comp = [2, 1, 1, 0, 1]
+[decks.21101.value]
+status_scale = 0.45
+pt_scale = 0.50
+fail_penalty_scale = 2.00
+ryoka_outgoing_scale = 0.17
+
+[decks.21011]
+comp = [2, 1, 0, 1, 1]
+[decks.21011.value]
+status_scale = 0.32
+pt_scale = 1.05
+buff_tier_scale = 0.30
+social_scale = 0.75
+fail_penalty_scale = 2.21
+
+[decks.21110]
+comp = [2, 1, 1, 1, 0]
+[decks.21110.value]
+status_scale = 0.45
+pt_scale = 0.85
+competition_urgency_scale = 0.37
+hint_scale = 1.15
+fail_penalty_scale = 1.70
+
+[decks.20111]
+comp = [2, 0, 1, 1, 1]
+[decks.20111.value]
+status_scale = 0.32
+pt_scale = 1.25
+level_scale = 1.15
+hint_scale = 1.30
+fail_penalty_scale = 1.70
+ryoka_outgoing_scale = 0.17

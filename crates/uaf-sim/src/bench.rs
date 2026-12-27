@@ -1,4 +1,4 @@
-//! 批量跑分、分布分位统计、APEX 效用与 CRN 配对对比（`uaf-sim`）
+//! 批量跑分、分布分位统计、五维统计、APEX 效用与 CRN 配对对比（`uaf-sim`）
 
 use std::sync::Arc;
 
@@ -12,6 +12,16 @@ use uaf_core::search::{SearchTrainer, apex};
 use uaf_core::{UafConfig, UafData, UafGame, UafTrainer, build_game, skill_eval};
 use umaai::Config;
 use umasim::game::{Game, Trainer};
+
+/// 原始五维坐标转实机面板显示口径（`> 1200` 折半）
+#[inline]
+fn display_stat(raw: i32) -> i32 {
+    if raw > 1200 {
+        1200 + (raw - 1200) / 2
+    } else {
+        raw
+    }
+}
 
 /// 单局终局样本
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -28,9 +38,15 @@ pub struct GameRunRecord {
     pub total_level: u16,
     /// 5 届运动会是否全 15 胜
     pub all_win: bool,
+    /// 终局实机面板五维（`> 1200` 已折半）
+    pub five_status: [i32; 5],
+    /// 终局实机面板五维上限（`> 1200` 已折半）
+    pub five_status_limit: [i32; 5],
+    /// 终局各维是否触顶
+    pub five_status_capped: [bool; 5],
 }
 
-/// 批量跑分统计汇总（含分位数、APEX CE 与 UAF 专属指标）
+/// 批量跑分统计汇总（含分位数、五维分布、APEX CE 与 UAF 专属指标）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchSummary {
     /// 总局数
@@ -61,14 +77,28 @@ pub struct BenchSummary {
     pub all_win_rate: f64,
     /// 平均 15 项总等级
     pub avg_total_level: f64,
+    /// 实机面板五维均值
+    pub status_mean: [f64; 5],
+    /// 实机面板五维 P10
+    pub status_p10: [f64; 5],
+    /// 实机面板五维 P50
+    pub status_p50: [f64; 5],
+    /// 实机面板五维 P90
+    pub status_p90: [f64; 5],
+    /// 实机面板五维上限均值
+    pub status_limit_mean: [f64; 5],
+    /// 实机面板五维顶格率
+    pub status_cap_rate: [f64; 5],
 }
 
 impl BenchSummary {
-    /// 返回仅用于展示的舍入副本（分数/标准差/ESS/总等级保留 1 位小数，比例保留 4 位小数），不影响内部 `f64` 精度
+    /// 返回仅用于展示的舍入副本（分数/标准差/ESS/总等级/五维保留 1 位小数，比例保留 4 位小数），不影响内部 `f64` 精度
     #[must_use]
     pub fn rounded_for_display(&self) -> Self {
         let r1 = |v: f64| (v * 10.0).round() / 10.0;
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+        let r1_arr = |a: [f64; 5]| [r1(a[0]), r1(a[1]), r1(a[2]), r1(a[3]), r1(a[4])];
+        let r4_arr = |a: [f64; 5]| [r4(a[0]), r4(a[1]), r4(a[2]), r4(a[3]), r4(a[4])];
         Self {
             games: self.games,
             mean: r1(self.mean),
@@ -84,6 +114,12 @@ impl BenchSummary {
             apex_ess_ratio: r4(self.apex_ess_ratio),
             all_win_rate: r4(self.all_win_rate),
             avg_total_level: r1(self.avg_total_level),
+            status_mean: r1_arr(self.status_mean),
+            status_p10: r1_arr(self.status_p10),
+            status_p50: r1_arr(self.status_p50),
+            status_p90: r1_arr(self.status_p90),
+            status_limit_mean: r1_arr(self.status_limit_mean),
+            status_cap_rate: r4_arr(self.status_cap_rate),
         }
     }
 }
@@ -123,8 +159,17 @@ pub fn run_one_game<T: Trainer<UafGame>>(
         }
     }
     let score = skill_eval::terminal_score(&game, skill_eval_cfg)?;
-    let skill_pt = game.uma().skill_pt;
-    let total_hints = game.uma().total_hints;
+    let uma = game.uma();
+    let skill_pt = uma.skill_pt;
+    let total_hints = uma.total_hints;
+    let mut five_status = [0i32; 5];
+    let mut five_status_limit = [0i32; 5];
+    let mut five_status_capped = [false; 5];
+    for i in 0..5 {
+        five_status[i] = display_stat(uma.five_status[i]);
+        five_status_limit[i] = display_stat(uma.five_status_limit[i]);
+        five_status_capped[i] = five_status[i] >= five_status_limit[i];
+    }
     let view = game.view();
     let all_win = !view.have_lose && view.color_win_count == [25, 25, 25];
     Ok(GameRunRecord {
@@ -134,6 +179,9 @@ pub fn run_one_game<T: Trainer<UafGame>>(
         total_hints,
         total_level: game.uaf.total_level(),
         all_win,
+        five_status,
+        five_status_limit,
+        five_status_capped,
     })
 }
 
@@ -148,7 +196,7 @@ pub fn run_batch(
     run_batch_with_distilled(cfg, data, uaf_cfg, None, games, base_seed)
 }
 
-/// 并行运行 `games` 局并汇总统计（可选挂载蒸馏残差头；`search_n == 0` 跑启发式，否则跑 `RACE + APEX`）
+/// 并行运行 `games` 局并汇总统计（可选挂载蒸馏残差头；`search_n == 0` 跑启发式，否则逐局独立 `LuckTracker` 跑搜索）
 pub fn run_batch_with_distilled(
     cfg: &Config,
     data: Arc<UafData>,
@@ -163,13 +211,31 @@ pub fn run_batch_with_distilled(
         let trainer = UafTrainer::with_distilled(uaf_cfg.clone(), distilled);
         (0..games)
             .into_par_iter()
-            .map(|i| run_one_game(cfg, data.clone(), skill_eval_cfg, &trainer, base_seed.wrapping_add(i as u64)))
+            .map(|i| {
+                run_one_game(
+                    cfg,
+                    data.clone(),
+                    skill_eval_cfg,
+                    &trainer,
+                    base_seed.wrapping_add(i as u64),
+                )
+            })
             .collect()
     } else {
-        let trainer = SearchTrainer::with_distilled(uaf_cfg.clone(), distilled);
+        let base_trainer = SearchTrainer::with_distilled(uaf_cfg.clone(), distilled);
         (0..games)
             .into_par_iter()
-            .map(|i| run_one_game(cfg, data.clone(), skill_eval_cfg, &trainer, base_seed.wrapping_add(i as u64)))
+            .map(|i| {
+                // 每局独立 LuckTracker，防止并行跑分时跨局污染 D-ARC 运气追踪态
+                let trainer = base_trainer.fresh_session();
+                run_one_game(
+                    cfg,
+                    data.clone(),
+                    skill_eval_cfg,
+                    &trainer,
+                    base_seed.wrapping_add(i as u64),
+                )
+            })
             .collect()
     };
     let records = records?;
@@ -197,12 +263,22 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
             apex_ess_ratio: 0.0,
             all_win_rate: 0.0,
             avg_total_level: 0.0,
+            status_mean: [0.0; 5],
+            status_p10: [0.0; 5],
+            status_p50: [0.0; 5],
+            status_p90: [0.0; 5],
+            status_limit_mean: [0.0; 5],
+            status_cap_rate: [0.0; 5],
         };
     }
     let scores: Vec<f64> = records.iter().map(|r| r.score).collect();
     let mean = scores.iter().sum::<f64>() / n as f64;
     let pt_mean = records.iter().map(|r| f64::from(r.skill_pt)).sum::<f64>() / n as f64;
-    let hint_mean = records.iter().map(|r| f64::from(r.total_hints)).sum::<f64>() / n as f64;
+    let hint_mean = records
+        .iter()
+        .map(|r| f64::from(r.total_hints))
+        .sum::<f64>()
+        / n as f64;
     let var = if n > 1 {
         scores.iter().map(|&s| (s - mean) * (s - mean)).sum::<f64>() / (n - 1) as f64
     } else {
@@ -215,10 +291,40 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
         sorted[idx.min(sorted.len() - 1)]
     };
     let all_win_rate = records.iter().filter(|r| r.all_win).count() as f64 / n as f64;
-    let avg_total_level = records.iter().map(|r| f64::from(r.total_level)).sum::<f64>() / n as f64;
+    let avg_total_level = records
+        .iter()
+        .map(|r| f64::from(r.total_level))
+        .sum::<f64>()
+        / n as f64;
     let apex_ce = apex::certainty_equivalent(&scores, &uaf_cfg.search.apex);
     let apex_ess = apex::kish_ess(&scores, &uaf_cfg.search.apex);
     let apex_ess_ratio = apex::ess_ratio(&scores, &uaf_cfg.search.apex);
+
+    let mut status_mean = [0.0; 5];
+    let mut status_p10 = [0.0; 5];
+    let mut status_p50 = [0.0; 5];
+    let mut status_p90 = [0.0; 5];
+    let mut status_limit_mean = [0.0; 5];
+    let mut status_cap_rate = [0.0; 5];
+    for dim in 0..5 {
+        let mut vals: Vec<i32> = records.iter().map(|r| r.five_status[dim]).collect();
+        vals.sort_unstable();
+        let q = |p: f64| -> f64 {
+            let idx = ((vals.len() - 1) as f64 * p).round() as usize;
+            f64::from(vals[idx.min(vals.len() - 1)])
+        };
+        status_mean[dim] = vals.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+        status_p10[dim] = q(0.10);
+        status_p50[dim] = q(0.50);
+        status_p90[dim] = q(0.90);
+        status_limit_mean[dim] = records
+            .iter()
+            .map(|r| f64::from(r.five_status_limit[dim]))
+            .sum::<f64>()
+            / n as f64;
+        status_cap_rate[dim] =
+            records.iter().filter(|r| r.five_status_capped[dim]).count() as f64 / n as f64;
+    }
 
     BenchSummary {
         games: n,
@@ -235,12 +341,25 @@ pub fn summarize(records: &[GameRunRecord], uaf_cfg: &UafConfig) -> BenchSummary
         apex_ess_ratio,
         all_win_rate,
         avg_total_level,
+        status_mean,
+        status_p10,
+        status_p50,
+        status_p90,
+        status_limit_mean,
+        status_cap_rate,
     }
 }
 
 /// 计算同种子 CRN 配对对比（`b` 相对 `a` 的增益）
-pub fn compare_paired(a: &[GameRunRecord], b: &[GameRunRecord], uaf_cfg: &UafConfig) -> Result<PairedDiff> {
-    ensure!(a.len() == b.len() && !a.is_empty(), "配对局数必须非空且相等");
+pub fn compare_paired(
+    a: &[GameRunRecord],
+    b: &[GameRunRecord],
+    uaf_cfg: &UafConfig,
+) -> Result<PairedDiff> {
+    ensure!(
+        a.len() == b.len() && !a.is_empty(),
+        "配对局数必须非空且相等"
+    );
     let n = a.len();
     let diffs: Vec<f64> = a.iter().zip(b).map(|(x, y)| y.score - x.score).collect();
     let mean_diff = diffs.iter().sum::<f64>() / n as f64;

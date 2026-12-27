@@ -10,10 +10,14 @@ use crate::game::{Action, Color, RyokaKind, TrainingPreview, UafGame, UafState, 
 use crate::skill_eval;
 
 /// 单决策点动作无关预计算上下文（纯栈、零堆分配，供估值层与蒸馏特征提取单趟共享）
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct TurnEvalContext {
     pub(crate) turn: i32,
+    pub(crate) weights: ValueWeightsConfig,
     pub(crate) raw_stat_weights: [f64; 5],
+    pub(crate) soft_remain: [f64; 5],
+    pub(crate) soft_reserve: f64,
+    pub(crate) buff_consume_pen: f64,
     pub(crate) avg_stat_weight: f64,
     pub(crate) pt_w: f64,
     pub(crate) comp: Option<(usize, i32, u8)>,
@@ -26,13 +30,121 @@ pub(crate) struct TurnEvalContext {
     pub(crate) small_fail_pen: f64,
 }
 
+/// 连续光滑软控溢顶积分函数（对齐 `HandwrittenLogic.cpp:statusSoftFunction`）：
+/// 距预扣软上限超过 `reserve` 时斜率 1.0，进入 `reserve` 缓冲区后线性衰减至 0.0，超软上限为 0.0
+#[inline]
+fn status_soft_fn(x: f64, reserve: f64) -> f64 {
+    if x >= 0.0 {
+        0.0
+    } else if reserve <= 1e-6 {
+        x
+    } else if x > -reserve {
+        -x * x / (2.0 * reserve)
+    } else {
+        x + 0.5 * reserve
+    }
+}
+
+/// 估算当前局面各维在软控溢顶前的剩余安全空间 `soft_remain[5]` 与缓冲区宽度 `soft_reserve`
+#[inline]
+pub(crate) fn compute_soft_cap_params(game: &UafGame) -> ([f64; 5], f64) {
+    let turn = game.turn();
+    let uma = game.uma();
+    let mut remain_train = (crate::MAX_TURN + 1 - turn - 2).max(0);
+    if remain_train == 2 {
+        remain_train = 1;
+    } else if remain_train >= 4 {
+        remain_train -= 2;
+    }
+    let rt = f64::from(remain_train);
+    let soft_reserve = (6.0 * rt * (1.0 - rt / (78.0 * 2.0))).max(0.0);
+
+    // 预扣剩余固定五维收益：终局全胜/普通奖励 + 结尾 + URA 3 场 + 凉花终局 + 剩余继承蓝因子
+    let mut fixed_all = 0.0;
+    if turn < 77 {
+        let finished = UafState::competition_finished_num(turn);
+        let have_lose = Color::ALL
+            .iter()
+            .any(|&c| game.uaf.color_win_stats(c, finished).1);
+        fixed_all += if have_lose { 30.0 } else { 55.0 } + 5.0;
+        let mul = 1.0 + 0.01 * f64::from(uma.race_bonus);
+        let ura_stat = (10.0 * mul).floor();
+        if turn < 73 {
+            fixed_all += ura_stat * 3.0;
+        } else if turn < 75 {
+            fixed_all += ura_stat * 2.0;
+        } else {
+            fixed_all += ura_stat;
+        }
+    }
+    let inherit_waves = i32::from(turn <= 29) + i32::from(turn <= 53);
+    let ryoka_end = if turn < 77 && game.uaf.ryoka.kind != RyokaKind::None {
+        25.0
+    } else {
+        0.0
+    };
+
+    let mut soft_remain = [0.0f64; 5];
+    for (i, slot) in soft_remain.iter_mut().enumerate() {
+        let inherit_fixed = f64::from(inherit_waves * game.base.inherit.blue_count[i] * 6);
+        let ryoka_extra = if i == 0 || i == 4 { ryoka_end } else { 0.0 };
+        let expected_fixed = (fixed_all + inherit_fixed + ryoka_extra) * 0.75;
+        *slot = f64::from(uma.five_status_limit[i] - uma.five_status[i]) - expected_fixed;
+    }
+    (soft_remain, soft_reserve)
+}
+
+/// 软控溢顶后的单维有效训练增量（平滑衰减临顶区间，硬超上限归零）
+#[inline]
+#[must_use]
+pub(crate) fn effective_soft_stat_gain(gain: i32, soft_remain: f64, soft_reserve: f64) -> f64 {
+    if gain <= 0 {
+        return 0.0;
+    }
+    let g = f64::from(gain);
+    let s0 = status_soft_fn(-soft_remain, soft_reserve);
+    let s1 = status_soft_fn(g - soft_remain, soft_reserve);
+    (s1 - s0).max(0.0)
+}
+
+/// 评估本次训练消耗全部生效中三色 Buff（各 -1 层）的机会成本（非训练动作不消耗 Buff）
+#[inline]
+#[must_use]
+pub(crate) fn buff_consumption_penalty(game: &UafGame, weights: &ValueWeightsConfig) -> f64 {
+    let turn = game.turn();
+    // 终局临近时 Buff 即将过期，按剩余回合线性衰减机会成本，避免末期囤积浪费
+    let tail_decay = (f64::from((crate::MAX_TURN - turn).max(0)) / 6.0).clamp(0.0, 1.0);
+    if tail_decay <= 0.0 {
+        return 0.0;
+    }
+    let mut pen = 0.0;
+    // 蓝 Buff（训练属性/PT 加成）
+    if game.uaf.buff_num[0] > 0 {
+        pen += 55.0;
+    }
+    // 红 Buff（高连击倍率，中后期随基础训练值升高价值递增）
+    if game.uaf.buff_num[1] > 0 {
+        let progress = (f64::from(turn.clamp(0, 77)) / 78.0).max(0.25);
+        pen += 80.0 * progress;
+    }
+    // 黄 Buff（全员红点双抽）
+    if game.uaf.buff_num[2] > 0 {
+        pen += 45.0;
+    }
+    pen * tail_decay * weights.buff_tier_scale
+}
+
 impl TurnEvalContext {
-    /// 按当前局面与配置预计算一次决策点上下文
+    /// 按当前局面与配置预计算一次决策点上下文（自动按卡组构成解析 `[decks.<name>]` 权重）
     #[must_use]
     pub(crate) fn new(game: &UafGame, config: &UafConfig) -> Self {
         let turn = game.turn();
         let uma = game.uma();
-        let weights = &config.value;
+        let weights = if config.decks.is_empty() {
+            config.value.clone()
+        } else {
+            config.resolve_value_weights(UafConfig::deck_composition(game.deck()))
+        };
         let mut raw_stat_weights = [0.0f64; 5];
         let mut stat_sum = 0.0;
         for (i, slot) in raw_stat_weights.iter_mut().enumerate() {
@@ -40,8 +152,11 @@ impl TurnEvalContext {
             *slot = w;
             stat_sum += w;
         }
+        let (soft_remain, soft_reserve) = compute_soft_cap_params(game);
+        let buff_consume_pen = buff_consumption_penalty(game, &weights);
         let avg_stat_weight = stat_sum / 5.0;
-        let pt_w = skill_eval::marginal_pt_weight_for_game(game, &config.skill_eval) * weights.pt_scale;
+        let pt_w =
+            skill_eval::marginal_pt_weight_for_game(game, &config.skill_eval) * weights.pt_scale;
         let comp = next_competition_info(game);
         let until_reset = turns_until_xiangtan_reset(game);
         let xt_unit_cost = if until_reset <= 1 {
@@ -127,7 +242,11 @@ impl TurnEvalContext {
 
         Self {
             turn,
+            weights,
             raw_stat_weights,
+            soft_remain,
+            soft_reserve,
+            buff_consume_pen,
             avg_stat_weight,
             pt_w,
             comp,
@@ -342,11 +461,13 @@ pub fn evaluate_training_action_with_config(
     let fail_p = (f64::from(preview.fail_rate[train]) / 100.0).clamp(0.0, 1.0);
     let succ_p = 1.0 - fail_p;
 
-    // 1. 属性与 PT 收益（PT 走技能池凹函数边际斜率）
+    // 1. 属性与 PT 收益（属性带预扣终局固定收益的软控溢顶积分；PT 走技能池凹函数边际斜率）
+    let (soft_remain, soft_reserve) = compute_soft_cap_params(game);
     let mut stat_score = 0.0;
     for i in 0..5 {
         if val[i] > 0 {
-            stat_score += f64::from(val[i])
+            let eff_gain = effective_soft_stat_gain(val[i], soft_remain[i], soft_reserve);
+            stat_score += eff_gain
                 * marginal_status_weight(turn, uma.five_status[i], uma.five_status_limit[i])
                 * weights.status_scale;
         }
@@ -442,7 +563,13 @@ pub fn evaluate_training_action_with_config(
         f64::from(xt_cost_num) * unit_cost * weights.xiangtan_cost_scale
     };
 
-    succ_p * (stat_score + level_score + social_score - vital_cost) - fail_pen - xt_penalty
+    // 7. 消耗三色 Buff 机会成本（无论训练成败都会扣除所有生效中 Buff 各 1 层）
+    let buff_pen = buff_consumption_penalty(game, weights);
+
+    succ_p * (stat_score + level_score + social_score - vital_cost)
+        - fail_pen
+        - xt_penalty
+        - buff_pen
 }
 
 /// 评估非训练动作（默认配置包装）
@@ -598,11 +725,12 @@ pub(crate) fn evaluate_training_action_fast(
     let fail_p = (f64::from(fail_rate) / 100.0).clamp(0.0, 1.0);
     let succ_p = 1.0 - fail_p;
 
-    // 1. 属性与 PT 收益
+    // 1. 属性与 PT 收益（软控溢顶积分，与 with_config 逐位一致）
     let mut stat_score = 0.0;
     for (i, &v) in val.iter().enumerate().take(5) {
         if v > 0 {
-            stat_score += f64::from(v) * ctx.raw_stat_weights[i] * weights.status_scale;
+            let eff_gain = effective_soft_stat_gain(v, ctx.soft_remain[i], ctx.soft_reserve);
+            stat_score += eff_gain * ctx.raw_stat_weights[i] * weights.status_scale;
         }
     }
     stat_score += f64::from(val[5]) * ctx.pt_w;
@@ -638,7 +766,8 @@ pub(crate) fn evaluate_training_action_fast(
             } else {
                 1.25
             };
-            level_score += f64::from(gap_closed) * 14.0 * urgency * weights.competition_urgency_scale;
+            level_score +=
+                f64::from(gap_closed) * 14.0 * urgency * weights.competition_urgency_scale;
             if next_lv >= req {
                 level_score += 45.0 * urgency * weights.competition_urgency_scale;
             }
@@ -681,7 +810,10 @@ pub(crate) fn evaluate_training_action_fast(
         f64::from(xt_cost_num) * ctx.xt_unit_cost * weights.xiangtan_cost_scale
     };
 
-    succ_p * (stat_score + level_score + social_score - vital_cost) - fail_pen - xt_penalty
+    succ_p * (stat_score + level_score + social_score - vital_cost)
+        - fail_pen
+        - xt_penalty
+        - ctx.buff_consume_pen
 }
 
 /// 复用 [`TurnEvalContext`] 的非训练动作估值（与 `evaluate_non_train_action_with_config` 逐位一致）
@@ -785,8 +917,7 @@ pub(crate) fn evaluate_non_train_action_fast(
             let vital_cost = 15.0
                 * marginal_vital_value(turn, (uma.vital - 8).max(0), uma.max_vital)
                 * weights.vital_cost_scale;
-            stat_total * ctx.avg_stat_weight * weights.status_scale + pt * pt_w
-                + mot_value(1) * 0.1
+            stat_total * ctx.avg_stat_weight * weights.status_scale + pt * pt_w + mot_value(1) * 0.1
                 - vital_cost
                 + charge_bonus
                 - 45.0
@@ -847,10 +978,10 @@ pub fn score_actions_with_config(
                     base,
                     &single,
                     &ctx,
-                    &config.value,
+                    &ctx.weights,
                 )
             }
-            other => evaluate_non_train_action_fast(game, other, &ctx, &config.value),
+            other => evaluate_non_train_action_fast(game, other, &ctx, &ctx.weights),
         };
         scores.push(s);
     }
@@ -869,7 +1000,11 @@ pub fn evaluate_event_choice_group(
     }
     let uma = &game.base.uma;
     let turn = game.turn();
-    let weights = &config.value;
+    let weights = if config.decks.is_empty() {
+        config.value.clone()
+    } else {
+        config.resolve_value_weights(UafConfig::deck_composition(game.deck()))
+    };
     let pt_w = skill_eval::marginal_pt_weight_for_game(game, &config.skill_eval) * weights.pt_scale;
     let mot_per = if turn < 60 { 85.0 } else { 45.0 };
     let remaining = f64::from((77 - turn).clamp(1, 77));
@@ -1088,5 +1223,62 @@ mod tests {
             "2000 高段斜率({w_high:.2})应高于 1220 刚过线斜率({w_post1200:.2})"
         );
         assert!((w_capped - 0.05).abs() < 1e-9, "满上限应衰减为极小值");
+    }
+
+    #[test]
+    fn soft_cap_attenuates_near_limit_and_buff_cost_penalizes_training() {
+        let mut game = make_test_game(60, 80);
+        game.base.uma.five_status[0] = 2160;
+        game.base.uma.five_status_limit[0] = 2200;
+        let (soft_remain, soft_reserve) = compute_soft_cap_params(&game);
+        let eff_near = effective_soft_stat_gain(80, soft_remain[0], soft_reserve);
+        assert!(
+            eff_near < 40.0,
+            "临上限且预扣终局固定属性后有效增益应显著衰减，实得 {eff_near:.2}"
+        );
+
+        let cfg = UafConfig::default();
+        assert_eq!(buff_consumption_penalty(&game, &cfg.value), 0.0);
+        game.uaf.buff_num = [1, 1, 1];
+        let pen = buff_consumption_penalty(&game, &cfg.value);
+        assert!(
+            pen > 20.0,
+            "三色 Buff 均激活时训练应承担 Buff 消费机会成本，实得 {pen:.2}"
+        );
+
+        // 验证 fast 与 with_config 逐位一致
+        game.base.distribution = vec![Vec::new(); 5];
+        let colors = game.uaf.training_color;
+        let preview = game.preview_training_with_colors(colors);
+        let slow = evaluate_training_action_with_config(
+            &game,
+            0,
+            Xiangtan::None,
+            colors,
+            &preview,
+            &cfg.value,
+            &cfg.skill_eval,
+        );
+        let ctx = TurnEvalContext::new(&game, &cfg);
+        let base = game.build_turn_training_base();
+        let mut counts = [0usize; 3];
+        for c in colors {
+            counts[c.as_index()] += 1;
+        }
+        let single = game.preview_single_train(&base, 0, colors, counts);
+        let fast = evaluate_training_action_fast(
+            &game,
+            0,
+            Xiangtan::None,
+            colors,
+            &base,
+            &single,
+            &ctx,
+            &ctx.weights,
+        );
+        assert!(
+            (slow - fast).abs() < 1e-9,
+            "fast({fast}) 与 with_config({slow}) 应逐位一致"
+        );
     }
 }

@@ -15,7 +15,7 @@ uaf-tools ──▶ uaf-sim ─┼─▶ uaf-core ──▶ umaai-next (umaai-co
 
 - **单向依赖，禁止反向依赖**：`uaf-core` 不得依赖业务 crate；`uaf-sim` 与 `uaf-ai` 互不依赖且不得依赖 `uaf-cli`；`uaf-launcher` 保持零业务依赖。
 - **不碰引擎仓**：接入与维护剧本时 `umaai-next` 的 `git diff` 应为空。
-- **范围裁剪**：生产搜索锁定 `RACE + APEX` + 单头动作残差蒸馏（`heads/distilled_head.rs`）；不建复盘模块（`review`）与 D-ARC / SAU 备选分支。
+- **范围裁剪**：生产搜索锁定 `scheme = "race"`，支持 `Mean / APEX / D-ARC (IF-Paired J-Race)` 显式双模式切换（`[search] mode`）、多选事件搜索（`[search] event`）、分卡组权重覆盖（`[decks.<name>]`）与单头动作残差蒸馏（`heads/distilled_head.rs`）；不建复盘模块（`review`）与 SAU 备选分支。
 
 ## 2. 架构硬约束
 

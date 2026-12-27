@@ -43,10 +43,10 @@ impl UafTrainer {
         Self { config, distilled }
     }
 
-    /// 按配置从数据目录自动加载 `distilled_apex.toml`（文件不存在时静默回退纯手写）
+    /// 按配置与 `search.mode` 从数据目录自动加载对应蒸馏权重（`darc/mean → distilled_darc.toml`、`apex → distilled_apex.toml`，缺失回退纯手写）
     pub fn load_from_data_dir(config: UafConfig, data_dir: impl AsRef<Path>) -> Result<Self> {
         let distilled = if config.trainer.use_distilled {
-            DistilledPolicy::load_optional(data_dir)?
+            DistilledPolicy::load_for_mode(data_dir, config.search.mode)?
         } else {
             None
         };
@@ -116,17 +116,12 @@ impl UafTrainer {
                         base,
                         &single,
                         &ctx,
-                        &self.config.value,
+                        &ctx.weights,
                     );
                     (s, colors, Some(single))
                 }
                 other => {
-                    let s = value::evaluate_non_train_action_fast(
-                        game,
-                        other,
-                        &ctx,
-                        &self.config.value,
-                    );
+                    let s = value::evaluate_non_train_action_fast(game, other, &ctx, &ctx.weights);
                     (s, game.uaf.training_color, None)
                 }
             };
@@ -203,12 +198,12 @@ impl UafTrainer {
                         base,
                         &single,
                         &ctx,
-                        &self.config.value,
+                        &ctx.weights,
                     );
                     (s, colors, Some(single))
                 }
                 other => (
-                    value::evaluate_non_train_action_fast(game, other, &ctx, &self.config.value),
+                    value::evaluate_non_train_action_fast(game, other, &ctx, &ctx.weights),
                     game.uaf.training_color,
                     None,
                 ),
@@ -321,11 +316,21 @@ impl Default for UafTrainer {
 }
 
 impl Trainer<UafGame> for UafTrainer {
-    fn select_action(&self, game: &UafGame, actions: &[Action], _rng: &mut StdRng) -> Result<usize> {
+    fn select_action(
+        &self,
+        game: &UafGame,
+        actions: &[Action],
+        _rng: &mut StdRng,
+    ) -> Result<usize> {
         self.best_action_index(game, actions)
     }
 
-    fn select_choice(&self, game: &UafGame, choices: &[Vec<EventChoice>], _rng: &mut StdRng) -> Result<usize> {
+    fn select_choice(
+        &self,
+        game: &UafGame,
+        choices: &[Vec<EventChoice>],
+        _rng: &mut StdRng,
+    ) -> Result<usize> {
         Ok(value::select_best_event_choice(game, choices, &self.config))
     }
 }
@@ -347,7 +352,13 @@ mod tests {
             persons: vec![],
             stage: Stage::Train,
             uaf: UafState {
-                training_color: [Color::Blue, Color::Red, Color::Yellow, Color::Blue, Color::Red],
+                training_color: [
+                    Color::Blue,
+                    Color::Red,
+                    Color::Yellow,
+                    Color::Blue,
+                    Color::Red,
+                ],
                 xiangtan_remain: 0,
                 ..UafState::default()
             },
@@ -368,9 +379,15 @@ mod tests {
         assert_eq!(actions[best], Action::Rest, "极低体力时应优先选择休息");
 
         // 挂载全零蒸馏头应与纯手写结果逐位一致
-        let zero_trainer = UafTrainer::with_distilled(UafConfig::default(), Some(Arc::new(DistilledPolicy::zeros())));
+        let zero_trainer = UafTrainer::with_distilled(
+            UafConfig::default(),
+            Some(Arc::new(DistilledPolicy::zeros())),
+        );
         assert!(zero_trainer.has_distilled());
-        assert_eq!(zero_trainer.score_actions(&game, &actions), trainer.score_actions(&game, &actions));
+        assert_eq!(
+            zero_trainer.score_actions(&game, &actions),
+            trainer.score_actions(&game, &actions)
+        );
         Ok(())
     }
 }

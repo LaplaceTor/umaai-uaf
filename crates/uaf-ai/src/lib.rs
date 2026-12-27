@@ -10,7 +10,9 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::{Value, json};
 use uaf_core::{UafConfig, UafData, UafGame, UafTrainer};
-use umaai::protocol::{BaseParams, DecisionEnvelope, final_payload, parse_base_status, parse_final_score};
+use umaai::protocol::{
+    BaseParams, DecisionEnvelope, final_payload, parse_base_status, parse_final_score,
+};
 use umasim::game::{Game, Trainer};
 use umasim::luck::{ActualChoiceInput, DecisionInput, DecisionSurface, LuckTracker, P90Config};
 
@@ -105,26 +107,40 @@ impl OnlineSession {
     }
 
     /// 处理终局帧 `finalScore.json` 并重置会话态以准备下一局
-    pub fn handle_final_frame(&mut self, frame_json: &str, expected_scenario_id: u32) -> Result<Value> {
+    pub fn handle_final_frame(
+        &mut self,
+        frame_json: &str,
+        expected_scenario_id: u32,
+    ) -> Result<Value> {
         let out = final_example(frame_json, expected_scenario_id)?;
         self.reset()?;
         Ok(out)
     }
 
-    fn observe_search(&mut self, turn: i32, hand_score: f64, best_score: f64, rollout_stdev: f64) -> Option<Value> {
+    fn observe_search(
+        &mut self,
+        turn: i32,
+        surface: DecisionSurface,
+        hand_score: f64,
+        best_score: f64,
+        actual_score: f64,
+        rollout_stdev: f64,
+    ) -> Option<Value> {
         if let Some(prev) = self.last_turn {
-            // 同回合重复帧去重：直接返回上次快照，避免重复推进 LuckTracker
-            if turn == prev {
+            // 同回合重复训练帧去重；事件帧后紧跟同回合训练帧允许继续推进
+            if turn == prev && surface == DecisionSurface::Train {
                 return self.last_luck_snapshot.clone();
             }
             if turn < prev && self.reset().is_err() {
                 return None;
             }
         }
-        self.last_turn = Some(turn);
+        if surface == DecisionSurface::Train {
+            self.last_turn = Some(turn);
+        }
         let input = DecisionInput {
             turn,
-            surface: DecisionSurface::Train,
+            surface,
             hand_official_score: hand_score,
             best_official_score: best_score,
             rollout_stdev: rollout_stdev.max(1.0),
@@ -135,7 +151,7 @@ impl OnlineSession {
             let _ = self.luck.record_actual(ActualChoiceInput {
                 hand_official_score: hand_score,
                 best_official_score: best_score,
-                actual_official_score: best_score,
+                actual_official_score: actual_score,
                 unbiased_actual_official_score: None,
             });
             json!({
@@ -146,6 +162,10 @@ impl OnlineSession {
         });
         self.last_luck_snapshot.clone_from(&snapshot);
         snapshot
+    }
+
+    fn luck_tracker(&self) -> &LuckTracker {
+        &self.luck
     }
 }
 
@@ -169,7 +189,15 @@ pub fn decide_frame_with_distilled(
     distilled: Option<Arc<uaf_core::heads::distilled_head::DistilledPolicy>>,
     decision_seed: u64,
 ) -> Result<Value> {
-    decide_frame_inner(frame_json, params, config, data, distilled, decision_seed, None)
+    decide_frame_inner(
+        frame_json,
+        params,
+        config,
+        data,
+        distilled,
+        decision_seed,
+        None,
+    )
 }
 
 fn decide_frame_inner(
@@ -182,10 +210,140 @@ fn decide_frame_inner(
     session: Option<&mut OnlineSession>,
 ) -> Result<Value> {
     let status = parse_base_status(frame_json)?;
-    let (game, _notes) =
-        UafGame::from_frame_json_with_skill_eval(frame_json, &status, params, data, &config.skill_eval)?;
+    let route_meta = uaf_core::game::restore::parse_frame_route_meta(frame_json);
+    let (game, _notes) = UafGame::from_frame_json_with_skill_eval(
+        frame_json,
+        &status,
+        params,
+        data,
+        &config.skill_eval,
+    )?;
     let view = game.view();
     let trainer = UafTrainer::with_distilled(config.clone(), distilled);
+
+    // 预留在线事件帧路由（对齐 matsuri-ai：`source == "event"` + `storyId` 查本地多选事件表）
+    if route_meta.source.as_deref() == Some("event") {
+        let Some(story_id) = route_meta.story_id else {
+            return Ok(DecisionEnvelope {
+                turn: status.turn,
+                scenario: SCENARIO_KEY,
+                decision_kind: "event",
+                action_index: 0,
+                score: 0.0,
+                candidate_scores: &[],
+                candidate_descriptions: &[],
+                candidate_n: 0,
+                scenario_extra: json!({
+                    "source": "event-unmapped",
+                    "story_id": Value::Null,
+                    "distilled_active": trainer.has_distilled(),
+                }),
+            }
+            .to_json());
+        };
+        let Some(event) = uaf_core::game::event::lookup_player_select_event(story_id) else {
+            return Ok(DecisionEnvelope {
+                turn: status.turn,
+                scenario: SCENARIO_KEY,
+                decision_kind: "event",
+                action_index: 0,
+                score: 0.0,
+                candidate_scores: &[],
+                candidate_descriptions: &[],
+                candidate_n: 0,
+                scenario_extra: json!({
+                    "source": "event-unmapped",
+                    "story_id": story_id,
+                    "distilled_active": trainer.has_distilled(),
+                }),
+            }
+            .to_json());
+        };
+        let luck_ref = session.as_deref().map(OnlineSession::luck_tracker);
+        let ev_out = uaf_core::search::search_event_choice_with_trainer(
+            &game,
+            event,
+            None,
+            config,
+            &trainer,
+            luck_ref,
+            decision_seed,
+        )?;
+        let is_apex = config.search.mode == uaf_core::config::SearchMode::Apex;
+        let display_scores = if is_apex {
+            &ev_out.candidate_ce
+        } else {
+            &ev_out.candidate_means
+        };
+        let best_score = display_scores.get(ev_out.best_idx).copied().unwrap_or(0.0);
+        let actual_mean = ev_out
+            .candidate_means
+            .get(ev_out.best_idx)
+            .copied()
+            .unwrap_or(0.0);
+        let best_mean = ev_out
+            .candidate_means
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let hand_mean = ev_out
+            .candidate_means
+            .get(ev_out.hand_idx)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(actual_mean);
+        let candidate_scores: Vec<Option<f64>> = display_scores
+            .iter()
+            .map(|&s| s.is_finite().then_some(s))
+            .collect();
+        let candidate_descriptions: Vec<String> = (0..event.choices.len())
+            .map(|i| format!("选项{}", i + 1))
+            .collect();
+        let best_n = ev_out
+            .candidate_n
+            .get(ev_out.best_idx)
+            .copied()
+            .unwrap_or(0);
+        let luck = if ev_out.total_rollouts > 0 && actual_mean.is_finite() && best_mean.is_finite()
+        {
+            session.and_then(|s| {
+                s.observe_search(
+                    status.turn,
+                    DecisionSurface::Event,
+                    hand_mean,
+                    best_mean,
+                    actual_mean,
+                    ev_out.best_stdev,
+                )
+            })
+        } else {
+            None
+        };
+        return Ok(DecisionEnvelope {
+            turn: status.turn,
+            scenario: SCENARIO_KEY,
+            decision_kind: "event",
+            action_index: ev_out.best_idx,
+            score: best_score,
+            candidate_scores: &candidate_scores,
+            candidate_descriptions: &candidate_descriptions,
+            candidate_n: best_n as i64,
+            scenario_extra: json!({
+                "source": "event-search",
+                "story_id": story_id,
+                "event_name": event.name,
+                "search_mode": config.search.mode.to_string(),
+                "darc_lambda": ev_out.darc_lambda,
+                "darc_gate_blocked": ev_out.darc_gate_blocked,
+                "distilled_active": trainer.has_distilled(),
+                "total_rollouts": ev_out.total_rollouts,
+                "luck": luck,
+            }),
+        }
+        .to_json());
+    }
+
     let actions = game.list_actions()?;
 
     // 生涯/URA 比赛回合无训练动作可选，直接返回比赛回合空候选信封，避免搜索阶段报错
@@ -214,25 +372,57 @@ fn decide_frame_inner(
     }
 
     if config.search.search_n > 0 {
-        let out = uaf_core::search::search_root_with_trainer(&game, config, &trainer, decision_seed)?;
-        let best_score = out.candidate_ce.get(out.best_idx).copied().unwrap_or(0.0);
-        let best_mean = out.candidate_means.get(out.best_idx).copied().unwrap_or(0.0);
+        let luck_ref = session.as_deref().map(OnlineSession::luck_tracker);
+        let out = uaf_core::search::search_root_with_trainer_and_luck(
+            &game,
+            config,
+            &trainer,
+            luck_ref,
+            decision_seed,
+        )?;
+        let is_apex = config.search.mode == uaf_core::config::SearchMode::Apex;
+        let display_scores = if is_apex {
+            &out.candidate_ce
+        } else {
+            &out.candidate_means
+        };
+        let best_score = display_scores.get(out.best_idx).copied().unwrap_or(0.0);
+        let actual_mean = out
+            .candidate_means
+            .get(out.best_idx)
+            .copied()
+            .unwrap_or(0.0);
+        let best_mean = out
+            .candidate_means
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
         // 统一官方分口径（算术均值），手写/策略基策与中选动作同尺度比较，避免混用 mean 与 APEX CE
         let hand_mean = out
             .candidate_means
             .get(out.policy_argmax)
             .copied()
             .filter(|v| v.is_finite())
-            .unwrap_or(best_mean);
-        let candidate_scores: Vec<Option<f64>> = out
-            .candidate_ce
+            .unwrap_or(actual_mean);
+        let candidate_scores: Vec<Option<f64>> = display_scores
             .iter()
             .map(|&s| s.is_finite().then_some(s))
             .collect();
-        let candidate_descriptions: Vec<String> = out.actions.iter().map(ToString::to_string).collect();
+        let candidate_descriptions: Vec<String> =
+            out.actions.iter().map(ToString::to_string).collect();
         let best_n = out.candidate_n.get(out.best_idx).copied().unwrap_or(0);
-        let luck = if best_mean.is_finite() {
-            session.and_then(|s| s.observe_search(status.turn, hand_mean, best_mean, out.best_stdev))
+        let luck = if actual_mean.is_finite() && best_mean.is_finite() {
+            session.and_then(|s| {
+                s.observe_search(
+                    status.turn,
+                    DecisionSurface::Train,
+                    hand_mean,
+                    best_mean,
+                    actual_mean,
+                    out.best_stdev,
+                )
+            })
         } else {
             None
         };
@@ -246,11 +436,13 @@ fn decide_frame_inner(
             candidate_descriptions: &candidate_descriptions,
             candidate_n: best_n as i64,
             scenario_extra: json!({
-                "source": "race-apex",
-                "apex_enabled": config.search.apex.enabled,
+                "source": format!("race-{}", config.search.mode),
+                "search_mode": config.search.mode.to_string(),
                 "apex_ess": out.best_ess,
                 "apex_ess_ratio": out.best_ess_ratio,
                 "apex_ess_warning": out.ess_warning,
+                "darc_lambda": out.darc_lambda,
+                "darc_gate_blocked": out.darc_gate_blocked,
                 "distilled_active": trainer.has_distilled(),
                 "coarse_filtered": out.coarse_filtered,
                 "coarse_survivors": out.coarse_survivors,
@@ -380,14 +572,20 @@ mod tests {
         let value = decide_frame(FRAME, &params, &uaf_cfg, data.clone(), 0)?;
         assert_eq!(value["type"], json!("decision"));
         assert_eq!(value["turn"], json!(31));
-        assert!(value["action_index"].as_u64().expect("下标") < uaf_core::game::MAX_ACTION_TYPE as u64);
+        assert!(
+            value["action_index"].as_u64().expect("下标") < uaf_core::game::MAX_ACTION_TYPE as u64
+        );
         assert_eq!(value["scenario_extra"]["distilled_active"], json!(false));
         assert_eq!(value["scenario_extra"]["xiangtan_remain"], json!(2));
         assert_eq!(value["scenario_extra"]["buff_num"], json!([2, 0, 1]));
-        assert_eq!(value["scenario_extra"]["color_level_total"], json!([100, 75, 50]));
+        assert_eq!(
+            value["scenario_extra"]["color_level_total"],
+            json!([100, 75, 50])
+        );
 
         let distilled = Arc::new(uaf_core::heads::distilled_head::DistilledPolicy::zeros());
-        let with_dist = decide_frame_with_distilled(FRAME, &params, &uaf_cfg, data, Some(distilled), 0)?;
+        let with_dist =
+            decide_frame_with_distilled(FRAME, &params, &uaf_cfg, data, Some(distilled), 0)?;
         assert_eq!(with_dist["scenario_extra"]["distilled_active"], json!(true));
         Ok(())
     }
@@ -410,7 +608,10 @@ mod tests {
         let race_frame = FRAME
             .replace("\"turn\": 31", "\"turn\": 32")
             .replace("\"isRacing\": false", "\"isRacing\": true")
-            .replace("\"uaf_trainingColor\": [1, 1, 2, 2, 3]", "\"uaf_trainingColor\": [0, 0, 0, 0, 0]");
+            .replace(
+                "\"uaf_trainingColor\": [1, 1, 2, 2, 3]",
+                "\"uaf_trainingColor\": [0, 0, 0, 0, 0]",
+            );
         let mut uaf_cfg = UafConfig::default();
         uaf_cfg.search.search_n = 16;
         let value = decide_frame(&race_frame, &params, &uaf_cfg, data, 0)?;
@@ -418,6 +619,41 @@ mod tests {
         assert_eq!(value["decision_kind"], json!("race"));
         assert_eq!(value["scenario_extra"]["source"], json!("race-turn"));
         assert_eq!(value["candidate_scores"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn event_frame_routes_to_event_search_or_unmapped() -> Result<()> {
+        let Some(engine_dir) = uaf_core::testing::static_data_dir() else {
+            return Ok(());
+        };
+        umaai_core::Data::init(&engine_dir)?;
+        let cfg = umaai::Config::load_from_data_root(&engine_dir, None)?;
+        let race_grades = cfg.race_grades()?.to_vec();
+        let params = BaseParams {
+            extra_count: cfg.inherit().extra_count,
+            race_grades: &race_grades,
+            friend_chara_id: 0,
+            friend_first_event: 0,
+        };
+        let data = Arc::new(UafData::load(uaf_core::testing::data_dir())?);
+        let mut uaf_cfg = UafConfig::default();
+        uaf_cfg.search.search_n = 8;
+        uaf_cfg.search.event = true;
+
+        let ev_frame = FRAME.replacen("{", "{\"source\": \"event\", \"storyId\": 4009,", 1);
+        let mapped = decide_frame(&ev_frame, &params, &uaf_cfg, data.clone(), 12)?;
+        assert_eq!(mapped["decision_kind"], json!("event"));
+        assert_eq!(mapped["scenario_extra"]["source"], json!("event-search"));
+        assert_eq!(mapped["candidate_scores"].as_array().map(Vec::len), Some(3));
+
+        let unmapped_frame = FRAME.replacen("{", "{\"source\": \"event\", \"storyId\": 999999,", 1);
+        let unmapped = decide_frame(&unmapped_frame, &params, &uaf_cfg, data, 12)?;
+        assert_eq!(unmapped["decision_kind"], json!("event"));
+        assert_eq!(
+            unmapped["scenario_extra"]["source"],
+            json!("event-unmapped")
+        );
         Ok(())
     }
 
@@ -438,8 +674,7 @@ mod tests {
 
     #[test]
     fn final_frame_produces_final_payload() {
-        let frame =
-            r#"{"scenarioId":7,"fiveStatus":[1,2,3,4,5],"fiveStatusLimit":[10,10,10,10,10],"skillPt":50,"turn":77}"#;
+        let frame = r#"{"scenarioId":7,"fiveStatus":[1,2,3,4,5],"fiveStatusLimit":[10,10,10,10,10],"skillPt":50,"turn":77}"#;
         let value = final_example(frame, 7).expect("终局帧");
         assert_eq!(value["type"], json!("final"));
         assert_eq!(value["accepted"], json!(true));

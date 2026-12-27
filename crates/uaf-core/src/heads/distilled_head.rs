@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use umasim::game::{Game, PersonType};
 
-use crate::config::SkillEvalConfig;
+use crate::config::{SearchMode, SkillEvalConfig};
 use crate::game::train::{SingleTrainPreview, TurnTrainingBase};
 use crate::game::{Action, Color, RyokaKind, TrainingPreview, UafGame, UafState, Xiangtan};
 use crate::skill_eval;
@@ -20,8 +20,10 @@ use crate::value::{
     TurnEvalContext, marginal_status_weight, next_competition_info, turns_until_xiangtan_reset,
 };
 
-/// APEX 冲顶蒸馏权重文件名（与 `uaf_config.toml` 同目录；缺失时安全回退 0 残差）
+/// APEX 冲顶蒸馏权重文件名（`mode = "apex"` 专用；与 `uaf_config.toml` 同目录；缺失时安全回退 0 残差）
 pub const DISTILLED_APEX_FILE: &str = "distilled_apex.toml";
+/// D-ARC / Mean 蒸馏权重文件名（`mode = "darc" | "mean"` 专用；缺失时回退加载 `distilled_apex.toml`）
+pub const DISTILLED_DARC_FILE: &str = "distilled_darc.toml";
 /// 蒸馏权重格式版本号
 pub const DISTILLED_VERSION: u32 = 4;
 /// UAF 局面全局特征维度（每决策点计算 1 次）
@@ -117,7 +119,8 @@ impl DistilledPolicy {
 
     /// 从 TOML 文本解析并严格校验维度
     pub fn parse_toml(text: &str) -> Result<Self> {
-        let raw: RawDistilledPolicy = toml::from_str(text).context("解析 distilled_apex.toml 失败")?;
+        let raw: RawDistilledPolicy =
+            toml::from_str(text).context("解析 distilled_apex.toml 失败")?;
         ensure!(
             raw.version == DISTILLED_VERSION,
             "[distilled] 版本应为 {DISTILLED_VERSION}，实得 {}",
@@ -128,9 +131,12 @@ impl DistilledPolicy {
             "[distilled] hidden 应为 {DISTILLED_HIDDEN_DIM}，实得 {}",
             raw.hidden
         );
-        let w_state = parse_matrix::<DISTILLED_HIDDEN_DIM, DISTILLED_STATE_DIM>(&raw.w_state, "w_state")?;
-        let w_cand = parse_matrix::<DISTILLED_HIDDEN_DIM, DISTILLED_CAND_DIM>(&raw.w_cand, "w_cand")?;
-        let group_bias = parse_matrix::<DISTILLED_GROUPS, DISTILLED_HIDDEN_DIM>(&raw.group_bias, "group_bias")?;
+        let w_state =
+            parse_matrix::<DISTILLED_HIDDEN_DIM, DISTILLED_STATE_DIM>(&raw.w_state, "w_state")?;
+        let w_cand =
+            parse_matrix::<DISTILLED_HIDDEN_DIM, DISTILLED_CAND_DIM>(&raw.w_cand, "w_cand")?;
+        let group_bias =
+            parse_matrix::<DISTILLED_GROUPS, DISTILLED_HIDDEN_DIM>(&raw.group_bias, "group_bias")?;
         let b1 = parse_vec::<DISTILLED_HIDDEN_DIM>(&raw.b1, "b1")?;
         let w2 = parse_vec::<DISTILLED_HIDDEN_DIM>(&raw.w2, "w2")?;
         Ok(Self {
@@ -148,8 +154,8 @@ impl DistilledPolicy {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("读取蒸馏权重失败: {}", path.display()))?;
-        let policy = Self::parse_toml(&text)
-            .with_context(|| format!("蒸馏权重来源: {}", path.display()))?;
+        let policy =
+            Self::parse_toml(&text).with_context(|| format!("蒸馏权重来源: {}", path.display()))?;
         Ok(Arc::new(policy))
     }
 
@@ -162,10 +168,35 @@ impl DistilledPolicy {
         Ok(Some(Self::load_file(&path)?))
     }
 
+    /// 按搜索模式从数据目录路由加载对应蒸馏权重（支持 `APEX / D-ARC` 双头无缝切换）
+    ///
+    /// - `SearchMode::Apex`：优先加载 `distilled_apex.toml`；
+    /// - `SearchMode::Darc | SearchMode::Mean`：优先加载 `distilled_darc.toml`，若不存在则回退 `distilled_apex.toml`。
+    pub fn load_for_mode(
+        data_dir: impl AsRef<Path>,
+        mode: SearchMode,
+    ) -> Result<Option<Arc<Self>>> {
+        let dir = data_dir.as_ref();
+        match mode {
+            SearchMode::Apex => Self::load_optional(dir),
+            SearchMode::Darc | SearchMode::Mean => {
+                let darc_path = dir.join(DISTILLED_DARC_FILE);
+                if darc_path.exists() {
+                    Ok(Some(Self::load_file(&darc_path)?))
+                } else {
+                    Self::load_optional(dir)
+                }
+            }
+        }
+    }
+
     /// 预计算局面隐藏层贡献 `h_state = b1 + W_state * state`（每决策点调用 1 次）
     #[inline]
     #[must_use]
-    pub fn precompute_state(&self, state: &[f32; DISTILLED_STATE_DIM]) -> [f32; DISTILLED_HIDDEN_DIM] {
+    pub fn precompute_state(
+        &self,
+        state: &[f32; DISTILLED_STATE_DIM],
+    ) -> [f32; DISTILLED_HIDDEN_DIM] {
         let mut h = self.b1;
         for (i, &x) in state.iter().enumerate() {
             if x == 0.0 {
@@ -258,7 +289,11 @@ pub fn extract_state_features(game: &UafGame) -> [f32; DISTILLED_STATE_DIM] {
     }
 
     f[18] = f32::from(game.uaf.xiangtan_remain) / 3.0;
-    f[19] = if game.uaf.last_turn_not_train { 1.0 } else { 0.0 };
+    f[19] = if game.uaf.last_turn_not_train {
+        1.0
+    } else {
+        0.0
+    };
     f[20] = if UafState::is_xiahesu(turn) { 1.0 } else { 0.0 };
     f[21] = f32::from(game.uaf.ryoka.stage) / 2.0;
     f[22] = f32::from(game.uaf.ryoka.outgoing_used) / 5.0;
@@ -323,7 +358,10 @@ pub fn extract_cand_features(
                         3 => 30,
                         _ => 39,
                     };
-                    ((f64::from(base_v) * game.uaf.ryoka.vital_bonus).floor() as i32, 1.0_f32)
+                    (
+                        (f64::from(base_v) * game.uaf.ryoka.vital_bonus).floor() as i32,
+                        1.0_f32,
+                    )
                 } else {
                     (5, 1.5_f32)
                 }
@@ -573,9 +611,15 @@ mod tests {
         assert_eq!(policy.score_candidate(&h, &cand, 0), 0.0);
 
         policy.b2 = 9999.0;
-        assert_eq!(policy.score_candidate(&h, &cand, 0), DISTILLED_RESIDUAL_CLAMP);
+        assert_eq!(
+            policy.score_candidate(&h, &cand, 0),
+            DISTILLED_RESIDUAL_CLAMP
+        );
         policy.b2 = -9999.0;
-        assert_eq!(policy.score_candidate(&h, &cand, 0), -DISTILLED_RESIDUAL_CLAMP);
+        assert_eq!(
+            policy.score_candidate(&h, &cand, 0),
+            -DISTILLED_RESIDUAL_CLAMP
+        );
     }
 
     #[test]
@@ -598,6 +642,20 @@ mod tests {
 
         let bad_ver = toml_text.replacen("version = 4", "version = 3", 1);
         assert!(DistilledPolicy::parse_toml(&bad_ver).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn load_for_mode_routes_darc_and_apex_distinct_heads() -> Result<()> {
+        let dir = crate::testing::data_dir();
+        let apex = DistilledPolicy::load_for_mode(&dir, SearchMode::Apex)?
+            .expect("应加载 distilled_apex.toml");
+        let darc = DistilledPolicy::load_for_mode(&dir, SearchMode::Darc)?
+            .expect("应加载 distilled_darc.toml");
+        let mean = DistilledPolicy::load_for_mode(&dir, SearchMode::Mean)?
+            .expect("Mean 模式应加载 distilled_darc.toml");
+        assert_eq!(darc, mean);
+        assert_ne!(apex, darc, "APEX 与 D-ARC 应加载各自独立蒸馏头");
         Ok(())
     }
 }

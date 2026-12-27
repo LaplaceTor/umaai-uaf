@@ -68,8 +68,14 @@ pub(crate) fn cached_event_data() -> Option<&'static CachedEventData> {
     }
     let built = CachedEventData {
         event_dist: data.consts.get_event_distribution(),
-        hint_attr: data.event_prob("hint_attr").unwrap_or(0.167).clamp(0.0, 1.0),
-        extra_train: data.event_prob("extra_train").unwrap_or(0.15).clamp(0.0, 1.0),
+        hint_attr: data
+            .event_prob("hint_attr")
+            .unwrap_or(0.167)
+            .clamp(0.0, 1.0),
+        extra_train: data
+            .event_prob("extra_train")
+            .unwrap_or(0.15)
+            .clamp(0.0, 1.0),
         base_hint_rate: (data.consts.base_hint_rate / 100.0).clamp(0.0, 1.0),
         max_hint_per_card: data.consts.max_hint_per_card,
         hint_event_value,
@@ -84,7 +90,40 @@ pub(crate) fn cached_event_data() -> Option<&'static CachedEventData> {
     CACHE.get()
 }
 
+/// 按事件 ID 查找本地事件表中带多选项的玩家决策事件（供在线 `source == "event"` 路由复用）
+#[must_use]
+pub fn lookup_player_select_event(story_id: u32) -> Option<&'static EventData> {
+    let cache = cached_event_data()?;
+    for bucket in &cache.story_by_turn {
+        for &ev in bucket {
+            if ev.id == story_id && ev.player_select && ev.choices.len() > 1 {
+                return Some(ev);
+            }
+        }
+    }
+    cache
+        .uma_events
+        .iter()
+        .chain(cache.card_events.iter())
+        .find(|ev| ev.id == story_id && ev.player_select && ev.choices.len() > 1)
+}
+
 impl UafGame {
+    /// 事件搜索分支：应用指定事件选项并补齐 `Stage::Begin` 后续固定动作（如 `turn == 24` 凉花新年事件）
+    pub(crate) fn finish_begin_after_event(
+        &mut self,
+        event: &EventData,
+        person_override: Option<usize>,
+        choice: usize,
+        rng: &mut impl Rng,
+    ) -> Result<()> {
+        self.apply_event_ref(event, person_override, choice, rng)?;
+        if self.base.turn == 24 {
+            self.handle_ryoka_fixed_event();
+        }
+        Ok(())
+    }
+
     /// 零克隆结算单条事件（`person_override` 用于借用静态支援卡事件时指定归属人头）
     pub(crate) fn apply_event_ref(
         &mut self,
@@ -157,7 +196,8 @@ impl UafGame {
             if !fixed.is_empty() {
                 for &ev in fixed {
                     if !ev.choices.is_empty() {
-                        let choice = trainer.select_choice(self, &ev.choices, decision)?;
+                        let choice =
+                            trainer.select_event_choice(self, ev, &ev.choices, decision)?;
                         self.apply_event_ref(ev, None, choice, rng)?;
                     }
                 }
@@ -170,7 +210,8 @@ impl UafGame {
             let events = self.generate_events(rng);
             for event in events {
                 if !event.choices.is_empty() {
-                    let choice = trainer.select_choice(self, &event.choices, decision)?;
+                    let choice =
+                        trainer.select_event_choice(self, &event, &event.choices, decision)?;
                     self.apply_event_ref(&event, None, choice, rng)?;
                 }
             }
@@ -211,7 +252,7 @@ impl UafGame {
                     && let Some(ev) = cache.card_events.get(idx)
                     && !ev.choices.is_empty()
                 {
-                    let choice = trainer.select_choice(self, &ev.choices, decision)?;
+                    let choice = trainer.select_event_choice(self, ev, &ev.choices, decision)?;
                     self.apply_event_ref(ev, Some(pid), choice, rng)?;
                 }
             }
@@ -233,7 +274,7 @@ impl UafGame {
                     && let Some(ev) = cache.uma_events.get(idx)
                     && !ev.choices.is_empty()
                 {
-                    let choice = trainer.select_choice(self, &ev.choices, decision)?;
+                    let choice = trainer.select_event_choice(self, ev, &ev.choices, decision)?;
                     self.apply_event_ref(ev, None, choice, rng)?;
                 }
             }
@@ -242,7 +283,7 @@ impl UafGame {
                     && let Some(ev) = cache.drop_motivation
                     && !ev.choices.is_empty()
                 {
-                    let choice = trainer.select_choice(self, &ev.choices, decision)?;
+                    let choice = trainer.select_event_choice(self, ev, &ev.choices, decision)?;
                     self.apply_event_ref(ev, None, choice, rng)?;
                 }
             }
@@ -315,7 +356,8 @@ impl UafGame {
             2 => {
                 // 第 3 段双选项均给干劲 +1：上选项「回 50 体力」vs 下选项「+45 基础速度」按实时边际分择优
                 let vital_gain = (50.0 * self.uaf.ryoka.vital_bonus).floor() as i32;
-                let eff_vital = vital_gain.min((self.base.uma.max_vital - self.base.uma.vital).max(0));
+                let eff_vital =
+                    vital_gain.min((self.base.uma.max_vital - self.base.uma.vital).max(0));
                 let vital_val = f64::from(eff_vital)
                     * marginal_vital_value(
                         self.base.turn,
@@ -448,7 +490,6 @@ impl UafGame {
         if self.base.uma.is_race_turn(self.base.turn) {
             if self.base.turn < 72 {
                 self.run_race_reward(3, 45);
-                self.add_vital(-15);
                 self.base.uma.set_race(self.base.turn);
                 if let Some(yayoi_idx) = self
                     .persons
@@ -519,9 +560,9 @@ impl UafGame {
             65 => {
                 self.base.uma.add_motivation(1);
                 // S9 后剧本事件：前 4 届运动会均综合优胜（>=12 胜）时发放「決死の覚悟」Lv1 Hint
-                let four_comp_won = self.uaf.win_history[..4].iter().all(|comp| {
-                    comp.iter().flat_map(|c| c.iter()).filter(|&&w| w).count() >= 12
-                });
+                let four_comp_won = self.uaf.win_history[..4]
+                    .iter()
+                    .all(|comp| comp.iter().flat_map(|c| c.iter()).filter(|&&w| w).count() >= 12);
                 if four_comp_won {
                     self.base.uma.total_hints += 1;
                 }
@@ -531,15 +572,12 @@ impl UafGame {
             }
             73 => {
                 self.run_race_reward(10, 40);
-                self.add_vital(-15);
             }
             75 => {
                 self.run_race_reward(10, 60);
-                self.add_vital(-15);
             }
             77 => {
                 self.run_race_reward(10, 80);
-                self.add_vital(-15);
 
                 // 记者羁绊终局奖励
                 let reporter_fb = self

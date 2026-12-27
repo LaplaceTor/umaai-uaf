@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+use uaf_core::config::SearchMode;
 use uaf_core::heads::distilled_head::DistilledPolicy;
 use uaf_core::{UafConfig, UafData};
 use uaf_sim::bench::run_batch_with_distilled;
@@ -15,6 +16,8 @@ fn main() -> Result<()> {
     let mut games: usize = 64;
     let mut search_n: usize = 0;
     let mut seed: u64 = 20261223;
+    let mut mode: Option<SearchMode> = None;
+    let mut no_event_search = false;
     let mut temp: Option<f64> = None;
     let mut ref_score: Option<f64> = None;
     let mut coarse_threshold: Option<usize> = None;
@@ -48,6 +51,17 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow!("--seed 需要整数"))?
                     .parse()
                     .context("--seed 必须为 u64")?;
+            }
+            "--mode" => {
+                mode = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--mode 需要 mean / apex / darc"))?
+                        .parse()
+                        .context("--mode 解析失败")?,
+                );
+            }
+            "--no-event-search" => {
+                no_event_search = true;
             }
             "--temp" => {
                 temp = Some(
@@ -102,11 +116,15 @@ fn main() -> Result<()> {
             }
             "--policy" => {
                 policy_path = Some(std::path::PathBuf::from(
-                    args.next().ok_or_else(|| anyhow!("--policy 需要权重文件路径"))?,
+                    args.next()
+                        .ok_or_else(|| anyhow!("--policy 需要权重文件路径"))?,
                 ));
             }
             "--decks" => {
-                decks_spec = Some(args.next().ok_or_else(|| anyhow!("--decks 需要预设列表或 all"))?);
+                decks_spec = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--decks 需要预设列表或 all"))?,
+                );
             }
             other => return Err(anyhow!("未知参数: {other}")),
         }
@@ -117,6 +135,12 @@ fn main() -> Result<()> {
     let data = Arc::new(UafData::load(DATA_ROOT)?);
     let mut uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".")?;
     uaf_cfg.search.search_n = search_n;
+    if let Some(m) = mode {
+        uaf_cfg.search.mode = m;
+    }
+    if no_event_search {
+        uaf_cfg.search.event = false;
+    }
     if no_distilled {
         uaf_cfg.trainer.use_distilled = false;
     }
@@ -142,11 +166,16 @@ fn main() -> Result<()> {
     let distilled = if let Some(ref path) = policy_path {
         Some(DistilledPolicy::load_file(path)?)
     } else if uaf_cfg.trainer.use_distilled {
-        DistilledPolicy::load_optional(DATA_ROOT)?
+        DistilledPolicy::load_for_mode(DATA_ROOT, uaf_cfg.search.mode)?
     } else {
         None
     };
-    eprintln!("[bench] distilled_active={}", distilled.is_some());
+    eprintln!(
+        "[bench] mode={} event_search={} distilled_active={}",
+        uaf_cfg.search.mode,
+        uaf_cfg.search.event,
+        distilled.is_some()
+    );
 
     if let Some(spec) = decks_spec {
         let presets = uaf_tools::parse_deck_presets(&spec)?;
@@ -154,8 +183,14 @@ fn main() -> Result<()> {
         for preset in presets {
             let mut deck_cfg = cfg.clone();
             deck_cfg.sim.cards = preset.cards.to_vec();
-            let (summary, _) =
-                run_batch_with_distilled(&deck_cfg, data.clone(), &uaf_cfg, distilled.clone(), games, seed)?;
+            let (summary, _) = run_batch_with_distilled(
+                &deck_cfg,
+                data.clone(),
+                &uaf_cfg,
+                distilled.clone(),
+                games,
+                seed,
+            )?;
             eprintln!(
                 "[bench:{}] games={} mean={:.1} pt={:.1} hint={:.1} stdev={:.1} p50={:.1} p90={:.1} p95={:.1} max={:.1} apex_ce={:.1} ess={:.1} ({:.1}%) all_win={:.2}% avg_lv={:.1}",
                 preset.name,
@@ -200,7 +235,10 @@ fn main() -> Result<()> {
             summary.all_win_rate * 100.0,
             summary.avg_total_level,
         );
-        println!("{}", serde_json::to_string_pretty(&summary.rounded_for_display())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary.rounded_for_display())?
+        );
     }
     Ok(())
 }

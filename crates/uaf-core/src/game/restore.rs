@@ -27,6 +27,33 @@ struct PersonFrame {
     is_hint: Option<bool>,
 }
 
+/// 在线帧事件路由元信息（对齐 `matsuri-ai` `source == "event"` + `storyId`）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameRouteMeta {
+    /// 帧来源（如 `"event"` / `"command"` / `"load"`）
+    pub source: Option<String>,
+    /// 事件剧情 ID（当 `source == Some("event")` 时用于查本地多选事件表）
+    pub story_id: Option<u32>,
+}
+
+/// 从在线帧 JSON 提取事件路由元信息（缺失字段返回 `None`，不因旧帧格式报错）
+#[must_use]
+pub fn parse_frame_route_meta(frame_json: &str) -> FrameRouteMeta {
+    let Ok(root) = serde_json::from_str::<Value>(frame_json) else {
+        return FrameRouteMeta::default();
+    };
+    let source = root
+        .get("source")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let story_id = root
+        .get("storyId")
+        .or_else(|| root.get("story_id"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    FrameRouteMeta { source, story_id }
+}
+
 /// UAF 在线协议扩展段（对齐旧 `UmaAi/Game/Protocol.cpp`）
 #[derive(Debug, Default, Deserialize)]
 struct UafFrameExtra {
