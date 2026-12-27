@@ -27,6 +27,7 @@ fn main() -> Result<()> {
     let mut no_distilled = false;
     let mut policy_path: Option<std::path::PathBuf> = None;
     let mut decks_spec: Option<String> = None;
+    let mut uma_override: Option<u32> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -126,12 +127,23 @@ fn main() -> Result<()> {
                         .ok_or_else(|| anyhow!("--decks 需要预设列表或 all"))?,
                 );
             }
+            "--uma" => {
+                uma_override = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--uma 需要马娘 ID"))?
+                        .parse()
+                        .context("--uma 必须为 u32")?,
+                );
+            }
             other => return Err(anyhow!("未知参数: {other}")),
         }
     }
 
     Data::init(DATA_ROOT)?;
-    let cfg = Config::load_with_overlay_file(DATA_ROOT, ".")?;
+    let mut cfg = Config::load_with_overlay_file(DATA_ROOT, ".")?;
+    if let Some(uma_id) = uma_override {
+        cfg.sim.uma = uma_id;
+    }
     let data = Arc::new(UafData::load(DATA_ROOT)?);
     let mut uaf_cfg = UafConfig::load_with_overlay_file(DATA_ROOT, ".")?;
     uaf_cfg.search.search_n = search_n;

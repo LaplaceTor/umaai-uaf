@@ -58,6 +58,7 @@ fn main() -> Result<()> {
     let mut mode: Option<SearchMode> = None;
     let mut policy_path: Option<PathBuf> = None;
     let mut decks_spec: Option<String> = None;
+    let mut umas_spec: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -109,6 +110,12 @@ fn main() -> Result<()> {
                         .ok_or_else(|| anyhow!("--decks 需要预设列表或 all"))?,
                 );
             }
+            "--umas" => {
+                umas_spec = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--umas 需要逗号分隔的马娘 ID 列表"))?,
+                );
+            }
             other => return Err(anyhow!("未知参数: {other}")),
         }
     }
@@ -143,11 +150,39 @@ fn main() -> Result<()> {
         Some(ref spec) => uaf_tools::parse_deck_presets(spec)?,
         None => Vec::new(),
     };
-    if !presets.is_empty() {
-        let names: Vec<&str> = presets.iter().map(|p| p.name).collect();
+    let uma_ids: Vec<u32> = match umas_spec {
+        Some(ref spec) => {
+            let mut ids = Vec::new();
+            for token in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let id: u32 = token
+                    .parse()
+                    .with_context(|| format!("--umas 马娘 ID 非法: {token:?}"))?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                return Err(anyhow!("--umas 不能为空"));
+            }
+            ids
+        }
+        None => Vec::new(),
+    };
+    if !presets.is_empty() || !uma_ids.is_empty() {
+        let deck_names: Vec<&str> = if presets.is_empty() {
+            vec!["default"]
+        } else {
+            presets.iter().map(|p| p.name).collect()
+        };
+        let uma_names: Vec<String> = if uma_ids.is_empty() {
+            vec![cfg.sim.uma.to_string()]
+        } else {
+            uma_ids.iter().map(u32::to_string).collect()
+        };
         eprintln!(
-            "[distill] multi-deck mode: {} (total games={})",
-            names.join(","),
+            "[distill] multi-config mode: decks={} umas={} (total games={})",
+            deck_names.join(","),
+            uma_names.join(","),
             games
         );
     }
@@ -155,9 +190,10 @@ fn main() -> Result<()> {
     let mut total_samples: usize = 0;
     let mut ess_warnings: usize = 0;
 
+    let n_decks = presets.len().max(1);
     for g in 0..games {
         let game_seed = seed.wrapping_add(g as u64);
-        let (deck_name, game_cfg) = if presets.is_empty() {
+        let (deck_name, mut game_cfg) = if presets.is_empty() {
             ("default".to_string(), cfg.clone())
         } else {
             let preset = presets[g % presets.len()];
@@ -165,6 +201,9 @@ fn main() -> Result<()> {
             c.sim.cards = preset.cards.to_vec();
             (preset.name.to_string(), c)
         };
+        if !uma_ids.is_empty() {
+            game_cfg.sim.uma = uma_ids[(g / n_decks) % uma_ids.len()];
+        }
         let mut game = build_game(&game_cfg, data.clone())?;
         game.set_rule_master(game_seed);
         let mut decision = StdRng::seed_from_u64(game_seed ^ 0xDEAD_BEEF_1234_5678);
