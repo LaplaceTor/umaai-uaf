@@ -367,8 +367,8 @@ fn evaluate_level_gains(
     let mut score = 0.0;
     let mut added_total: u16 = 0;
 
-    for i in 0..5 {
-        if colors[i] != sel_color {
+    for (i, &color) in colors.iter().enumerate() {
+        if color != sel_color {
             continue;
         }
         let cur_lv = game.uaf.training_level[c][i];
